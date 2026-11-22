@@ -40,6 +40,8 @@ import {
   isSoftware, 
   isMetadataTask,
   getFileCategory,
+  isTvShowName,
+  resolveMediaDownloadDir,
   sanitizeMagnetLink,
   isGoogleDriveUrl,
   extractGdriveId,
@@ -110,6 +112,33 @@ function App() {
   const stoppedTasksRef = useRef<Aria2Task[]>([]);
   useEffect(() => { activeTasksRef.current = [...activeTasks, ...waitingTasks]; }, [activeTasks, waitingTasks]);
   useEffect(() => { stoppedTasksRef.current = stoppedTasks; }, [stoppedTasks]);
+
+  // Shared helper to resolve destination directory from filename (routes TV Series to TV Shows/<Show>/Season XX)
+  const resolveCategoryDir = useCallback(async (filename: string, baseDir: string): Promise<string | undefined> => {
+    if (!filename || !baseDir) return undefined;
+    const cleanBaseDir = baseDir.replace(/[/\\]+$/, '') || '/downloads';
+    const category = getFileCategory(filename);
+
+    if (category === 'video' || isVideoName(filename)) {
+      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
+      const headers: Record<string, string> = {};
+      if (secret) headers['Authorization'] = `Bearer ${secret}`;
+      return resolveMediaDownloadDir({
+        title: filename,
+        category: isTvShowName(filename) ? 'tv' : 'movies',
+        baseDir: cleanBaseDir,
+        apiUrl: getApiUrl('resolve-media-dir'),
+        headers,
+      });
+    }
+
+    let subfolder = '';
+    if (category === 'audio') subfolder = localStorage.getItem('ariazero_audio_folder') || 'Audio';
+    else if (category === 'documents') subfolder = localStorage.getItem('ariazero_doc_folder') || 'Documents';
+    else if (category === 'software') subfolder = localStorage.getItem('ariazero_software_folder') || 'Software';
+
+    return subfolder ? `${cleanBaseDir}/${subfolder}` : undefined;
+  }, [getApiUrl]);
 
   // Wrap addUri with auto-categorization and Google Drive resolution
   const addUriWithCategory = useCallback(async (uri: string, options?: Record<string, string>) => {
@@ -198,18 +227,11 @@ function App() {
             }
 
             // Auto-categorize if filename is known
-            if (data.filename) {
+            if (data.filename && !mergedOptions.dir) {
               const baseDir = globalOptionsRef.current.dir || '/downloads';
-              const category = getFileCategory(data.filename);
-              let subfolder = '';
-              if (category === 'video' || isVideoName(data.filename)) subfolder = 'Movies';
-              else if (category === 'audio') subfolder = localStorage.getItem('ariazero_audio_folder') || 'Audio';
-              else if (category === 'documents') subfolder = localStorage.getItem('ariazero_doc_folder') || 'Documents';
-              else if (category === 'software') subfolder = localStorage.getItem('ariazero_software_folder') || 'Software';
-
-              if (subfolder && !mergedOptions.dir) {
-                const cleanBaseDir = baseDir.replace(/[/\\]$/, '');
-                mergedOptions.dir = `${cleanBaseDir}/${subfolder}`;
+              const resolvedDir = await resolveCategoryDir(data.filename, baseDir);
+              if (resolvedDir) {
+                mergedOptions.dir = resolvedDir;
               }
             }
 
@@ -256,24 +278,14 @@ function App() {
       }
 
       if (filename) {
-        const category = getFileCategory(filename);
-        let subfolder = '';
-        
-        if (category === 'video' || isVideoName(filename)) {
-          subfolder = 'Movies';
-        }
-        else if (category === 'audio') subfolder = localStorage.getItem('ariazero_audio_folder') || 'Audio';
-        else if (category === 'documents') subfolder = localStorage.getItem('ariazero_doc_folder') || 'Documents';
-        else if (category === 'software') subfolder = localStorage.getItem('ariazero_software_folder') || 'Software';
-
-        if (subfolder) {
-          const cleanBaseDir = baseDir.replace(/[/\\]$/, '');
-          mergedOptions.dir = `${cleanBaseDir}/${subfolder}`;
+        const resolvedDir = await resolveCategoryDir(filename, baseDir);
+        if (resolvedDir) {
+          mergedOptions.dir = resolvedDir;
         }
       }
     }
     return addUri(sanitizedUri, Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined);
-  }, [addUri, showToast, getApiUrl]);
+  }, [addUri, showToast, getApiUrl, resolveCategoryDir]);
 
   // Smart download handler: when a link is detected from clipboard/magnet/drag
   const handleLinkDetected = useCallback((url: string, source?: 'url_param' | 'clipboard' | 'drag') => {
@@ -304,6 +316,19 @@ function App() {
     }
   }, [addUriWithCategory, showToast]);
 
+  const addTorrentWithCategory = useCallback(async (base64: string, options?: Record<string, string>, filename?: string) => {
+    const autoCategorizeEnabled = localStorage.getItem('ariazero_auto_categorize_enabled') !== 'false';
+    const baseDir = globalOptionsRef.current.dir || '/downloads';
+    const mergedOptions: Record<string, string> = { ...options };
+    if (!mergedOptions.dir && autoCategorizeEnabled && filename) {
+      const resolvedDir = await resolveCategoryDir(filename, baseDir);
+      if (resolvedDir) {
+        mergedOptions.dir = resolvedDir;
+      }
+    }
+    return addTorrent(base64, Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined);
+  }, [addTorrent, resolveCategoryDir]);
+
   const handleTorrentDetected = useCallback((base64: string, filename: string) => {
     showToast({
       type: 'info',
@@ -311,18 +336,18 @@ function App() {
       message: filename,
       action: {
         label: 'Download Now',
-        onClick: () => {
-          addTorrent(base64);
+        onClick: async () => {
+          await addTorrentWithCategory(base64, undefined, filename);
           showToast({
             type: 'success',
             title: 'Torrent Download Started',
-            message: 'Adding torrent to queue',
+            message: `Adding ${filename} to queue`,
           });
         },
       },
       duration: 8000,
     });
-  }, [addTorrent, showToast]);
+  }, [addTorrentWithCategory, showToast]);
 
   // Keep a ref of globalOptions to prevent scheduler teardown/recreate loops
   const globalOptionsRef = useRef(globalOptions);
@@ -479,7 +504,7 @@ function App() {
         fetchGlobalOptions={fetchGlobalOptions}
         updateGlobalOptions={updateGlobalOptions}
         addUri={addUriWithCategory}
-        addTorrent={addTorrent}
+        addTorrent={addTorrentWithCategory}
         selectedGid={selectedGid}
         taskPeers={taskPeers}
         taskServers={taskServers}
@@ -527,8 +552,8 @@ interface AppContentProps {
   clearStopped: () => void;
   fetchGlobalOptions: () => void;
   updateGlobalOptions: (options: Record<string, string>) => void;
-  addUri: (uri: string) => void;
-  addTorrent: (base64: string) => void;
+  addUri: (uri: string, options?: Record<string, string>) => void;
+  addTorrent: (base64: string, options?: Record<string, string>, filename?: string) => Promise<any>;
   selectedGid: string | null;
   taskPeers: any[];
   taskServers: any[];
@@ -1072,7 +1097,7 @@ function AppContent({
     } else {
       if (!torrentFile) return;
       try {
-        await addTorrent(torrentFile.base64);
+        await addTorrent(torrentFile.base64, undefined, torrentFile.name);
         showToast({
           type: 'success',
           title: 'Torrent Started',
@@ -1396,6 +1421,7 @@ function AppContent({
           {activeTab === 'search' && (
             <SearchTorrentsPage
               addUri={addUri}
+              addTorrent={addTorrent}
               showToast={showToast}
             />
           )}

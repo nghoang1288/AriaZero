@@ -172,6 +172,7 @@ def is_file_completed_on_disk(filename):
     check_dirs = [
         base_dir,
         os.path.join(base_dir, "Movies"),
+        os.path.join(base_dir, "TV Shows"),
         os.path.join(base_dir, "TV Series"),
         os.path.join(base_dir, "Games")
     ]
@@ -1932,6 +1933,120 @@ def retry_gdrive_queue_item(qid):
     finally:
         conn.close()
 
+_TV_EPISODE_RE = re.compile(
+    r'(?:^|[\s._\-\[\(])(?:s(\d{1,2})\.?e(\d{1,3})|(\d{1,2})x(\d{2}))(?:[\s._\-\]\[]|$)',
+    re.IGNORECASE,
+)
+_TV_SEASON_RE = re.compile(
+    r'(?:^|[\s._\-\[\(])(?:season[\s._-]*(\d{1,2})|s(\d{1,2})(?=[\s._-]*(?:1080p|720p|2160p|4k|uhd|web|hdtv|bluray|bdrip|x264|x265|hevc|complete|pack|multi|$))|complete[\s._-]+series)(?:[\s._\-\]\[]|$)',
+    re.IGNORECASE,
+)
+
+
+def is_tv_show_name(name):
+    """Return True if a release title or filename looks like a TV series or episode."""
+    if not name:
+        return False
+    return bool(_TV_EPISODE_RE.search(name) or _TV_SEASON_RE.search(name))
+
+
+def _sanitize_folder_segment(segment):
+    """Strip unsafe path characters and normalize whitespace for a folder name."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', ' ', segment or '')
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' .-_')
+    return cleaned
+
+
+def _normalize_show_key(name):
+    """Normalize a show name (ignoring trailing year and punctuation) for folder matching."""
+    without_year = re.sub(r'\(\s*(?:19|20)\d{2}\s*\)\s*$', '', name or '')
+    return re.sub(r'[^a-z0-9]', '', without_year.lower())
+
+
+def parse_tv_show_info(name):
+    """Extract (show_name, year, season_num, is_episode) from a TV release title or filename."""
+    raw = (name or '').strip()
+    # Strip known media/torrent file extension before parsing
+    raw = re.sub(r'\.(?:mkv|mp4|avi|mov|flv|wmv|webm|ts|m4v|torrent)$', '', raw, flags=re.IGNORECASE)
+
+    ep_match = _TV_EPISODE_RE.search(raw)
+    season_match = None if ep_match else _TV_SEASON_RE.search(raw)
+    marker = ep_match or season_match
+
+    is_episode = bool(ep_match)
+    season_num = None
+    if ep_match:
+        season_num = int(ep_match.group(1) or ep_match.group(3))
+        prefix = raw[:ep_match.start()]
+    elif season_match:
+        s_val = season_match.group(1) or season_match.group(2)
+        season_num = int(s_val) if s_val else None
+        prefix = raw[:season_match.start()]
+    else:
+        prefix = raw
+
+    # Remove release tags/codec noise if no Sxx marker was found
+    if not marker:
+        codec_match = re.search(r'(?i)[\s._\-\[\(](?:1080p|720p|2160p|4k|uhd|web-?dl|webrip|bluray|bdrip|hdrip|hdtv|x264|x265|hevc)', prefix)
+        if codec_match:
+            prefix = prefix[:codec_match.start()]
+
+    year = None
+    year_match = re.search(r'[\s._\-\(\[]((?:19|20)\d{2})[\s._\-\)\]]*$', prefix)
+    if year_match:
+        year = year_match.group(1)
+        prefix = prefix[:year_match.start()]
+
+    # Remove bracketed prefixes/suffixes like [EZTV]
+    prefix = re.sub(r'\[[^\]]*\]', ' ', prefix)
+    prefix = re.sub(r'[._]+', ' ', prefix)
+    show_name = _sanitize_folder_segment(prefix)
+
+    # Title-case only if the name has no uppercase letters or is all uppercase
+    if show_name and (show_name.islower() or show_name.isupper()):
+        show_name = show_name.title()
+
+    return show_name, year, season_num, is_episode
+
+
+def resolve_media_dir(title, category='', base_dir='/downloads'):
+    """Resolve the Jellyfin-compatible download directory under base_dir."""
+    clean_base = (base_dir or '/downloads').rstrip('/\\') or '/downloads'
+    cat_lower = (category or '').strip().lower()
+
+    if cat_lower in ('games', 'trending games'):
+        return f"{clean_base}/Games"
+
+    is_tv = cat_lower in ('tv', 'tv series', 'tv shows', 'tvshows') or is_tv_show_name(title)
+    if not is_tv:
+        return f"{clean_base}/Movies"
+
+    tv_root = os.path.join(clean_base, "TV Shows")
+    show_name, year, season_num, is_episode = parse_tv_show_info(title)
+    if not show_name:
+        return f"{clean_base}/TV Shows"
+
+    # Match existing series folder in TV Shows (e.g. "VisionQuest (2026)" for "visionquest.s01e03...")
+    target_key = _normalize_show_key(show_name)
+    matched_folder = None
+    if target_key and os.path.isdir(tv_root):
+        try:
+            for entry in sorted(os.listdir(tv_root)):
+                full_entry = os.path.join(tv_root, entry)
+                if os.path.isdir(full_entry) and _normalize_show_key(entry) == target_key:
+                    matched_folder = entry
+                    break
+        except Exception:
+            pass
+
+    show_folder = matched_folder or (f"{show_name} ({year})" if year else show_name)
+    show_folder = _sanitize_folder_segment(show_folder) or "TV Show"
+
+    if is_episode and season_num is not None:
+        return f"{clean_base}/TV Shows/{show_folder}/Season {season_num:02d}"
+    return f"{clean_base}/TV Shows/{show_folder}"
+
+
 def send_to_aria2(direct_url, filename=None, header_str=None):
     secret = os.environ.get('ARIA2_RPC_SECRET')
     aria2_port = os.environ.get('ARIA2_RPC_PORT', '6800')
@@ -1947,11 +2062,8 @@ def send_to_aria2(direct_url, filename=None, header_str=None):
 
     if filename:
         fn_lower = filename.lower()
-        if any(ext in fn_lower for ext in ['.mkv', '.mp4', '.avi', '.mov']):
-            if re.search(r'\bs\d{1,2}e\d{1,2}\b', fn_lower):
-                opts["dir"] = "/downloads/TV Series"
-            else:
-                opts["dir"] = "/downloads/Movies"
+        if any(ext in fn_lower for ext in ['.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts']):
+            opts["dir"] = resolve_media_dir(filename, base_dir="/downloads")
         elif any(ext in fn_lower for ext in ['.iso', '.zip', '.rar', '.exe']):
             opts["dir"] = "/downloads/Games"
 
@@ -2240,6 +2352,32 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 force = query_params.get('force', ['false'])[0].lower() in ('true', '1')
                 omdb_key = self.headers.get('X-OMDb-API-Key') or self.headers.get('x-omdb-api-key') or OMDB_API_KEY
                 result = get_trending(cat, omdb_key, force_refresh=force)
+
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self._send_cors_headers()
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode('utf-8'))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header('Content-Type', 'application/json')
+                self._send_cors_headers()
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
+        elif self.path.startswith('/api/resolve-media-dir'):
+            if not self.check_auth():
+                return
+            try:
+                query_params = parse_qs(urlparse(self.path).query)
+                title = query_params.get('title', [''])[0]
+                category = query_params.get('category', [''])[0]
+                base_dir = query_params.get('base_dir', ['/downloads'])[0] or '/downloads'
+                # Keep base_dir inside /downloads
+                if not base_dir.startswith('/downloads'):
+                    base_dir = '/downloads'
+                resolved = resolve_media_dir(title, category=category, base_dir=base_dir)
+                media_type = 'tv' if (category.lower() in ('tv', 'tv series', 'tv shows', 'tvshows') or is_tv_show_name(title)) else ('games' if category.lower() in ('games', 'trending games') else 'movies')
+                result = {"dir": resolved, "mediaType": media_type}
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')

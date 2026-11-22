@@ -178,4 +178,97 @@ export function parseDownloadUrls(input: string): string[] {
   ));
 }
 
+const TV_EPISODE_RE = /(?:^|[\s._\-\[\(])(?:s(\d{1,2})\.?e(\d{1,3})|(\d{1,2})x(\d{2}))(?:[\s._\-\]\[]|$)/i;
+const TV_SEASON_RE = /(?:^|[\s._\-\[\(])(?:season[\s._-]*(\d{1,2})|s(\d{1,2})(?=[\s._-]*(?:1080p|720p|2160p|4k|uhd|web|hdtv|bluray|bdrip|x264|x265|hevc|complete|pack|multi|$))|complete[\s._-]+series)(?:[\s._\-\]\[]|$)/i;
+
+export function isTvShowName(filename: string): boolean {
+  if (!filename) return false;
+  return TV_EPISODE_RE.test(filename) || TV_SEASON_RE.test(filename);
+}
+
+export function getFallbackTvShowDir(title: string, baseDir = '/downloads'): string {
+  const cleanBase = (baseDir || '/downloads').replace(/[/\\]+$/, '') || '/downloads';
+  const raw = (title || '').trim().replace(/\.(?:mkv|mp4|avi|mov|flv|wmv|webm|ts|m4v|torrent)$/i, '');
+
+  const epMatch = raw.match(TV_EPISODE_RE);
+  const seasonMatch = epMatch ? null : raw.match(TV_SEASON_RE);
+  const isEpisode = Boolean(epMatch);
+
+  let seasonNum: number | null = null;
+  let prefix = raw;
+  if (epMatch && epMatch.index !== undefined) {
+    seasonNum = parseInt(epMatch[1] || epMatch[3], 10);
+    prefix = raw.slice(0, epMatch.index);
+  } else if (seasonMatch && seasonMatch.index !== undefined) {
+    const sVal = seasonMatch[1] || seasonMatch[2];
+    seasonNum = sVal ? parseInt(sVal, 10) : null;
+    prefix = raw.slice(0, seasonMatch.index);
+  } else {
+    const codecMatch = prefix.match(/[\s._\-\[\(](?:1080p|720p|2160p|4k|uhd|web-?dl|webrip|bluray|bdrip|hdrip|hdtv|x264|x265|hevc)/i);
+    if (codecMatch && codecMatch.index !== undefined) {
+      prefix = prefix.slice(0, codecMatch.index);
+    }
+  }
+
+  let year: string | null = null;
+  const yearMatch = prefix.match(/[\s._\-\(\[]((?:19|20)\d{2})[\s._\-\)\]]*$/);
+  if (yearMatch && yearMatch.index !== undefined) {
+    year = yearMatch[1];
+    prefix = prefix.slice(0, yearMatch.index);
+  }
+
+  let showName = prefix
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.\-_]+|[\s.\-_]+$/g, '');
+
+  if (showName && (showName === showName.toLowerCase() || showName === showName.toUpperCase())) {
+    showName = showName.replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  if (!showName) {
+    return `${cleanBase}/TV Shows`;
+  }
+
+  const showFolder = year ? `${showName} (${year})` : showName;
+  if (isEpisode && seasonNum !== null && !Number.isNaN(seasonNum)) {
+    const padded = String(seasonNum).padStart(2, '0');
+    return `${cleanBase}/TV Shows/${showFolder}/Season ${padded}`;
+  }
+  return `${cleanBase}/TV Shows/${showFolder}`;
+}
+
+export async function resolveMediaDownloadDir(params: {
+  title: string;
+  category?: string;
+  baseDir?: string;
+  apiUrl: string;
+  headers?: Record<string, string>;
+}): Promise<string> {
+  const { title, category = '', baseDir = '/downloads', apiUrl, headers } = params;
+  const cleanBase = (baseDir || '/downloads').replace(/[/\\]+$/, '') || '/downloads';
+  const catLower = category.trim().toLowerCase();
+  const isTv = ['tv', 'tv series', 'tv shows', 'tvshows'].includes(catLower) || isTvShowName(title);
+  const fallback = isTv ? getFallbackTvShowDir(title, cleanBase) : `${cleanBase}/Movies`;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const url = `${apiUrl}?title=${encodeURIComponent(title)}&category=${encodeURIComponent(category)}&base_dir=${encodeURIComponent(cleanBase)}`;
+    const res = await fetch(url, { headers, signal: controller.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.dir) return data.dir;
+    }
+  } catch {
+    // Fallback to deterministic local classification
+  }
+  return fallback;
+}
+
+
+
 

@@ -2,11 +2,12 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Flame, Film, Tv, Gamepad, ShieldAlert, ArrowDown, ExternalLink, RotateCw } from 'lucide-react';
 import { formatBytes } from '../useAria2';
 import { useApiUrl } from '../hooks/useApiUrl';
+import { isTvShowName, resolveMediaDownloadDir } from '../utils/taskUtils';
 import type { ToastMessage } from '../Toast';
 
 interface SearchTorrentsPageProps {
   addUri: (uri: string, options?: Record<string, string>) => void;
-  addTorrent?: (base64: string) => void;
+  addTorrent?: (base64: string, options?: Record<string, string>) => void;
   showToast: (toast: Omit<ToastMessage, 'id'>) => void;
 }
 
@@ -206,13 +207,19 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
     if (isGame) {
       options.dir = '/downloads/Games';
     } else {
-      // Per user request, all Movies, TV Series, and video torrents route directly to /downloads/Movies
-      options.dir = '/downloads/Movies';
+      const isTv = category === 'TV Series' || activeCategory === 'tv' || isTvShowName(title);
+      options.dir = await resolveMediaDownloadDir({
+        title,
+        category: isTv ? 'tv' : 'movies',
+        baseDir: '/downloads',
+        apiUrl: getApiUrl('resolve-media-dir'),
+        headers: getHeaders(),
+      });
     }
 
     if (magnetUri) {
       addUri(magnetUri, options);
-      showToast({ title: 'Download Started', message: `Downloading: ${title.slice(0, 40)}...`, type: 'success' });
+      showToast({ title: 'Download Started', message: `Downloading to ${options.dir}: ${title.slice(0, 40)}...`, type: 'success' });
       return;
     }
 
@@ -225,11 +232,11 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
           const data = await res.json();
           if (data.magnetUri) {
             addUri(data.magnetUri, options);
-            showToast({ title: 'Download Started', message: `Downloading: ${title.slice(0, 40)}...`, type: 'success' });
+            showToast({ title: 'Download Started', message: `Downloading to ${options.dir}: ${title.slice(0, 40)}...`, type: 'success' });
             return;
           } else if (data.base64 && addTorrent) {
-            addTorrent(data.base64);
-            showToast({ title: 'Download Started', message: `Downloading: ${title.slice(0, 40)}...`, type: 'success' });
+            addTorrent(data.base64, options);
+            showToast({ title: 'Download Started', message: `Downloading to ${options.dir}: ${title.slice(0, 40)}...`, type: 'success' });
             return;
           } else if (data.error) {
             showToast({ title: 'Download Error', message: data.error, type: 'error' });

@@ -590,10 +590,11 @@ export function useAria2() {
     });
   }, [createRpcPromise]);
 
-  const addTorrent = useCallback((base64: string) => {
+  const addTorrent = useCallback((base64: string, options?: Record<string, string>) => {
     const id = `action_addTorrent_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     return createRpcPromise(id, () => {
-      sendRpcRef.current('aria2.addTorrent', [base64], id);
+      const params = options && Object.keys(options).length > 0 ? [base64, [], options] : [base64];
+      sendRpcRef.current('aria2.addTorrent', params, id);
     });
   }, [createRpcPromise]);
 
