@@ -263,3 +263,47 @@ Không phát hiện file `.env`, `.db`, `.key`, `.pem`, `auth.json`, Docker Hub 
 9. **Hiện trạng công cụ trên máy dev (Windows):**
    - **Đã có:** `git`, `gh`, `node`, `npm`, `pnpm`, `python`.
    - **Chưa có trong PATH:** `go`, `docker`, `gitleaks`. Trước khi bước sang Phase 1–3, cần cài `go` (≥1.24) và `docker` (hoặc dùng máy Linux / CI để chạy `docker build` và `smoke_test.sh`).
+
+---
+
+## 9. Quyết định đã chốt sau Phase 0 (Bổ sung #1 & #2)
+
+Các điểm mở ở mục 8 và §13 đã được chủ repo chốt trong [PLAN-v1.md](./PLAN-v1.md) (Bổ sung #1 và #2):
+
+- **Phạm vi v1.0 (Strangler):** Go làm gateway chính (HTTP/WS `/jsonrpc`, auth, security headers, supervisor); `disk_space_api.py` tiếp tục chạy nội bộ ở `127.0.0.1:8081` phía sau Go để giữ nguyên 18 endpoints & pollers hiện có, và sẽ port dần sang Go từ v1.1 đến v1.4.
+- **Database:** v1.0 giữ nguyên `/config/ariazero_history.db` (chỉ Python ghi); Go dùng DB riêng `/config/ariazero/ariazero.db` (`sessions`, `schema_migrations`). Gộp ở v1.4.
+- **Port BitTorrent:** Giữ `6881` (`tcp+udp`), `ARIA2_BT_PORT=6881`.
+- **Base image:** `debian:trixie-slim` cho mọi stage Debian (không dùng Alpine).
+- **Jackett:** Tách container riêng (profile `search`), bỏ script tự thêm indexer.
+- **Môi trường dev/test:** Thực hiện build Docker, Go test/lint, WebUI build và smoke test trực tiếp trên `sv222` (SSH alias `ai-docker`); không cần cài Go/Docker trên Windows.
+
+---
+
+## 10. Môi trường dev/test trên sv222 (Bước 0)
+
+Khảo sát read-only trên host `192.168.50.222` (SSH alias `ai-docker`):
+
+- **Kiến trúc (`uname -m`):** `x86_64`
+- **Docker / Compose:** Docker `29.1.3` (Server & Client), `DockerRootDir=/var/lib/docker`, Docker Compose `v2.40.3+ds1-0ubuntu1~24.04.1`
+- **User SSH (`id`):** `uid=1000(illusion88) gid=1000(illusion88)`, thuộc nhóm `docker` (`113`)
+- **Dung lượng đĩa (`df -h`):**
+  - `/` (`/dev/sda1`): `58G` total, `46G` used, **`12G` avail** (`81%`) — đạt ngưỡng `>= 10 GB`, cần theo dõi kỹ trước mỗi lần build.
+  - `/data` (`/dev/sdb`): `59G` total, `14G` used, `43G` avail (`25%`).
+  - `//192.168.50.123/downloads` mounted tại `/home/illusion88/aria2/downloads` (`295G` total, `20G` avail).
+- **Port đang bị chiếm (tổng quan các container đang chạy):**
+  - `ariazero`: `445/tcp`, `6881/tcp+udp`, `16980->80/tcp`, `16800->6800/tcp`
+  - `jellyfin`: `8096/tcp`, `8920/tcp`
+  - Các dịch vụ khác trên host: `1455`, `1883`, `2283`, `3000`, `8082`, `8083`, `8085`, `8091`, `8226`, `8317`, `8765`, `8789`, `9001`, `11451`, `20128`, `51121`, `54545` (dải dev `26980–26999` hoàn toàn trống).
+- **Container AriaZero production (`ariazero`):**
+  - Image: `illusion1208/ariazero:latest` (`sha256:e80d0ead8bf77f376054573b12eaf4f592fe3e9b867862396cc781634517fc88`)
+  - User: `<default/root>`
+  - Mounts:
+    - `/home/illusion88/aria2/config` → `/config` (`rw=true`, owner `1000:1000`)
+    - `/home/illusion88/aria2/downloads` → `/downloads` (`rw=true`, CIFS share `//192.168.50.123/downloads`, owner `1000:1000`)
+  - Port bindings: `80/tcp -> 16980`, `6800/tcp -> 16800`, `445/tcp -> 445`, `6881/tcp -> 6881`, `6881/udp -> 6881`
+  - Tên các biến env (đã ẩn toàn bộ giá trị): `PATH`, `OMDB_API_KEY`, `ARIA2_RPC_SECRET`
+- **Container Jellyfin (`jellyfin`):**
+  - Image: `jellyfin/jellyfin:latest`
+  - User: **`1000:101`** (`TZ=Asia/Ho_Chi_Minh`)
+  - Mounts: `/home/illusion88/aria2/downloads` → `/media/ariazero-downloads` (`rw=true`), `/home/illusion88/docker-apps/qbittorrent/downloads` → `/media/downloads` (`rw=true`), `/home/illusion88/docker-apps/jellyfin/{cache,config}`
+  - Ghi chú cho Phase 6: UID của Jellyfin là `1000` trùng với owner hiện tại (`1000:1000`) của `/home/illusion88/aria2/downloads` (CIFS mount) và `/home/illusion88/aria2/config`. Khi deploy v1 production, dùng `PUID=1000`, `PGID=1000` (hoặc đồng bộ group/UMASK phù hợp với CIFS mount).
