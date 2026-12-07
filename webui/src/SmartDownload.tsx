@@ -12,19 +12,8 @@ interface SmartDownloadProps {
 }
 
 // ---------------------------------------------------------------------------
-// Provider
+// Helpers & Provider
 // ---------------------------------------------------------------------------
-
-function extractUrls(text: string, regex: RegExp): string[] {
-  const matches = text.match(regex);
-  return matches ? [...new Set(matches)] : [];
-}
-
-function isInputElement(el: EventTarget | null): boolean {
-  if (!el || !(el instanceof HTMLElement)) return false;
-  const tag = el.tagName.toLowerCase();
-  return tag === 'input' || tag === 'textarea' || el.isContentEditable;
-}
 
 function extractUrls(text: string, regex: RegExp): string[] {
   const matches = text.match(regex);

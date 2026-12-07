@@ -510,8 +510,8 @@ export default function TaskDetailsDrawer({
                         <span className="text-[10px] text-text-dim">{peer.seeding === 'true' ? 'Seeding' : 'Leeching'}</span>
                       </div>
                       <div className="text-right font-mono">
-                        <span className="text-cyan-400 block">↓ {formatSpeed(peer.downloadSpeed)}</span>
-                        <span className="text-emerald-400 text-[10px] block">↑ {formatSpeed(peer.uploadSpeed)}</span>
+                        <span className="text-cyan-400 block">↓ {formatSpeed(peer.downloadSpeed ?? '0')}</span>
+                        <span className="text-emerald-400 text-[10px] block">↑ {formatSpeed(peer.uploadSpeed ?? '0')}</span>
                       </div>
                     </div>
                   ))
