@@ -1,0 +1,10 @@
+max-connection-per-server=16
+min-split-size=10M
+split=16
+max-concurrent-downloads=5
+allow-overwrite=true
+auto-file-renaming=false
+force-save=false
+check-integrity=true
+max-tries=10
+retry-wait=5

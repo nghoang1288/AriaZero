@@ -13,11 +13,14 @@ import urllib.request
 import urllib.error
 import http.cookiejar
 import hashlib
+import hmac
+import signal
 from urllib.parse import urlparse, parse_qs, urlencode, quote
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-DB_PATH = '/config/ariazero_history.db'
+CONFIG_DIR = os.environ.get('ARIAZERO_CONFIG_DIR', '/config').rstrip('/\\') or '/config'
+DB_PATH = os.path.join(CONFIG_DIR, 'ariazero_history.db')
 OMDB_API_KEY = os.environ.get('OMDB_API_KEY', '').strip()
 OMDB_CACHE_TTL = 604800  # 7 days in seconds
 
@@ -995,8 +998,7 @@ def cleanup_old_hash_jobs():
 
 # === Jackett Integration ===
 
-JACKETT_API_BASE = "http://127.0.0.1:9117"
-JACKETT_CONFIG_PATH = "/config/jackett/ServerConfig.json"
+JACKETT_CONFIG_PATH = os.path.join(CONFIG_DIR, 'jackett', 'ServerConfig.json')
 _trending_cache = {}
 _trending_cache_time = {}
 _trending_lock = threading.Lock()
@@ -1043,7 +1045,13 @@ def tracker_updater_poller():
             pass
         time.sleep(86400)
 
+def get_jackett_base_url():
+    return os.environ.get('JACKETT_URL', '').strip().rstrip('/')
+
 def get_jackett_api_key():
+    env_key = os.environ.get('JACKETT_API_KEY', '').strip()
+    if env_key:
+        return env_key
     try:
         with open(JACKETT_CONFIG_PATH, 'r') as f:
             config = json.load(f)
@@ -1052,12 +1060,15 @@ def get_jackett_api_key():
         return ""
 
 def search_jackett(query, categories=None, t="search"):
+    jackett_url = get_jackett_base_url()
+    if not jackett_url:
+        return {"error": "Jackett is not configured", "results": []}
     api_key = get_jackett_api_key()
     if not api_key:
         return {"error": "Jackett API key not found", "results": []}
     params = {"apikey": api_key, "q": query, "t": t}
     if categories: params["cat"] = categories
-    url = f"{JACKETT_API_BASE}/jackett/api/v2.0/indexers/all/results/torznab/api?{urlencode(params)}"
+    url = f"{jackett_url}/api/v2.0/indexers/all/results/torznab/api?{urlencode(params)}"
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/xml"})
         with urllib.request.urlopen(req, timeout=12) as resp:
@@ -1424,7 +1435,10 @@ def parse_torznab_xml(xml_data):
 
             # Also check <link> for Jackett proxy download URL
             link_url = item.findtext('link', '')
-            if not magnet_uri and not torrent_url and link_url and '/jackett/' in link_url:
+            jackett_base = get_jackett_base_url()
+            if not magnet_uri and not torrent_url and link_url and (
+                '/jackett/' in link_url or '/dl/' in link_url or (jackett_base and link_url.startswith(jackett_base))
+            ):
                 torrent_url = link_url
 
             info_url = item.findtext('comments', '') or item.findtext('link', '')
@@ -1469,12 +1483,16 @@ def parse_torznab_xml(xml_data):
 
 def get_jackett_status():
     """Check if Jackett is running and configured correctly."""
+    jackett_url = get_jackett_base_url()
+    if not jackett_url:
+        return {"running": False, "message": "Jackett is not configured (set JACKETT_URL and JACKETT_API_KEY)."}
+
     api_key = get_jackett_api_key()
     if not api_key:
-        return {"running": False, "message": "Jackett API key not found. Jackett may still be starting up. Visit /jackett/ to configure."}
+        return {"running": False, "message": "Jackett API key not found."}
 
     try:
-        url = f"{JACKETT_API_BASE}/jackett/api/v2.0/indexers/all/results/torznab/api?apikey={api_key}&t=caps"
+        url = f"{jackett_url}/api/v2.0/indexers/all/results/torznab/api?apikey={api_key}&t=caps"
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=5) as resp:
             if resp.getcode() == 200:
@@ -2192,22 +2210,11 @@ def auto_retry_poller():
 
 
 class DiskSpaceHandler(BaseHTTPRequestHandler):
-    def _send_cors_headers(self):
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-
     def _send_json(self, data, status=200):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
-        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(json.dumps(data).encode('utf-8'))
-
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self._send_cors_headers()
-        self.end_headers()
 
     def check_auth(self):
         secret = os.environ.get('ARIA2_RPC_SECRET')
@@ -2218,16 +2225,14 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
         if not auth_header or not auth_header.startswith('Bearer '):
             self.send_response(401)
             self.send_header('Content-Type', 'application/json')
-            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(json.dumps({"error": "Unauthorized"}).encode('utf-8'))
             return False
         
         token = auth_header[7:]
-        if token != secret:
+        if not hmac.compare_digest(token, secret):
             self.send_response(401)
             self.send_header('Content-Type', 'application/json')
-            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(json.dumps({"error": "Unauthorized"}).encode('utf-8'))
             return False
@@ -2248,13 +2253,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 }
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(data).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/settings':
@@ -2264,13 +2267,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 settings = get_all_system_settings()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(settings).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/history':
@@ -2280,13 +2281,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 records = fetch_history()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(records).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/file-hash/status'):
@@ -2300,7 +2299,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if not file_path:
                     self.send_response(400)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Missing path parameter"}).encode('utf-8'))
                     return
@@ -2310,13 +2308,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                     
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(job).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/search'):
@@ -2334,13 +2330,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/trending'):
@@ -2355,13 +2349,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/resolve-media-dir'):
@@ -2381,13 +2373,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/resolve-torrent'):
@@ -2403,13 +2393,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path.startswith('/api/resolve-gdrive'):
@@ -2467,13 +2455,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/gdrive-queue':
@@ -2483,13 +2469,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 queue_data = get_gdrive_queue()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(queue_data).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/jackett-status':
@@ -2499,13 +2483,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 result = get_jackett_status()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         else:
@@ -2522,7 +2504,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if content_length > 1048576:
                     self.send_response(413)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Payload too large"}).encode('utf-8'))
                     return
@@ -2538,7 +2519,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                     conn.commit()
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
                 finally:
@@ -2546,7 +2526,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/delete-files':
@@ -2565,7 +2544,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if content_length > 1048576:
                     self.send_response(413)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Payload too large"}).encode('utf-8'))
                     return
@@ -2614,7 +2592,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                             
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({
                     "deleted": deleted_paths,
@@ -2624,7 +2601,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/history/delete':
@@ -2636,7 +2612,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if content_length > 1048576:
                     self.send_response(413)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Payload too large"}).encode('utf-8'))
                     return
@@ -2647,7 +2622,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if not gid:
                     self.send_response(400)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Missing gid"}).encode('utf-8'))
                     return
@@ -2655,13 +2629,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 deleted = delete_history_record(gid)
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"success": deleted}).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/history/clear':
@@ -2676,13 +2648,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 clear_history()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/file-hash':
@@ -2694,7 +2664,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if content_length > 1048576:
                     self.send_response(413)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Payload too large"}).encode('utf-8'))
                     return
@@ -2706,7 +2675,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if not file_path:
                     self.send_response(400)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Missing path"}).encode('utf-8'))
                     return
@@ -2721,7 +2689,6 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 if not os.path.exists(real_path) or os.path.isdir(real_path):
                     self.send_response(404)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "File not found"}).encode('utf-8'))
                     return
@@ -2736,13 +2703,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                         
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps(job).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/gdrive-queue/delete':
@@ -2758,13 +2723,11 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                     delete_from_gdrive_queue(qid)
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         elif self.path == '/api/gdrive-queue/retry':
@@ -2780,26 +2743,25 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                     retry_res = retry_gdrive_queue_item(qid)
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps(retry_res).encode('utf-8'))
                 else:
                     self.send_response(400)
                     self.send_header('Content-Type', 'application/json')
-                    self._send_cors_headers()
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Missing payload"}).encode('utf-8'))
             except Exception as e:
                 self.send_response(500)
                 self.send_header('Content-Type', 'application/json')
-                self._send_cors_headers()
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         else:
             self.send_response(404)
             self.end_headers()
 
-def run(port=8080):
+def run(port=None):
+    if port is None:
+        port = int(os.environ.get('LEGACY_API_PORT', '8081'))
     init_db()
     t = threading.Thread(target=background_poller, daemon=True)
     t.start()
@@ -2822,8 +2784,17 @@ def run(port=8080):
     
     server_address = ('127.0.0.1', port)
     httpd = ThreadingHTTPServer(server_address, DiskSpaceHandler)
-    print(f"Starting disk space API on port {port}...")
+
+    def _handle_shutdown(signum, frame):
+        print(f"Received signal {signum}, shutting down legacy API...")
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+    signal.signal(signal.SIGINT, _handle_shutdown)
+
+    print(f"Starting legacy API on 127.0.0.1:{port}...")
     httpd.serve_forever()
+    httpd.server_close()
 
 if __name__ == '__main__':
     run()
