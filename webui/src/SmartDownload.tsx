@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useRef, createContext, useContext, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { SmartDownloadContext } from './smartDownloadContext';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -10,20 +11,8 @@ interface SmartDownloadProps {
   onTorrentDetected?: (base64: string, filename: string) => void;
 }
 
-interface SmartDownloadContextValue {
-  isDragging: boolean;
-}
-
 // ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
-
-const SmartDownloadContext = createContext<SmartDownloadContextValue>({
-  isDragging: false,
-});
-
-// ---------------------------------------------------------------------------
-// Helpers
+// Provider
 // ---------------------------------------------------------------------------
 
 function extractUrls(text: string, regex: RegExp): string[] {
@@ -37,9 +26,16 @@ function isInputElement(el: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || el.isContentEditable;
 }
 
-// ---------------------------------------------------------------------------
-// Provider
-// ---------------------------------------------------------------------------
+function extractUrls(text: string, regex: RegExp): string[] {
+  const matches = text.match(regex);
+  return matches ? [...new Set(matches)] : [];
+}
+
+function isInputElement(el: EventTarget | null): boolean {
+  if (!el || !(el instanceof HTMLElement)) return false;
+  const tag = el.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || el.isContentEditable;
+}
 
 export function SmartDownloadProvider({
   children,
@@ -249,12 +245,4 @@ export function SmartDownloadProvider({
       {children}
     </SmartDownloadContext.Provider>
   );
-}
-
-// ---------------------------------------------------------------------------
-// Hook
-// ---------------------------------------------------------------------------
-
-export function useSmartDownload(): SmartDownloadContextValue {
-  return useContext(SmartDownloadContext);
 }

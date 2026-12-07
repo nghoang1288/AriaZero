@@ -1,12 +1,8 @@
 import { useCallback } from 'react';
 
 export function getApiUrl(path: string): string {
-  if (location.port === '5173') {
-    return `http://${location.hostname || 'localhost'}:16980/api/${path}`;
-  }
-  const protocol = location.protocol === 'https:' ? 'https' : 'http';
-  const port = location.port ? `:${location.port}` : '';
-  return `${protocol}://${location.hostname}${port}/api/${path}`;
+  const clean = path.replace(/^\/+/, '');
+  return `/api/${clean}`;
 }
 
 export function useApiUrl() {
@@ -16,4 +12,3 @@ export function useApiUrl() {
 
   return { getApiUrl: stableGetApiUrl };
 }
-

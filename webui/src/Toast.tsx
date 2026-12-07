@@ -1,10 +1,4 @@
-import React, {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useState,
-} from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle,
@@ -12,27 +6,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-
-/* ------------------------------------------------------------------ */
-/*  Types                                                              */
-/* ------------------------------------------------------------------ */
-
-export interface ToastMessage {
-  id: string;
-  type: 'success' | 'info' | 'warning' | 'error';
-  title: string;
-  message?: string;
-  action?: {
-    label: string;
-    onClick: () => void;
-  };
-  duration?: number; // ms, default 5000
-}
-
-interface ToastContextValue {
-  showToast: (toast: Omit<ToastMessage, 'id'>) => void;
-  dismissToast: (id: string) => void;
-}
+import { ToastContext, type ToastMessage } from './toastContext';
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                          */
@@ -75,20 +49,6 @@ const ICON_MAP: Record<ToastMessage['type'], React.ElementType> = {
   warning: AlertTriangle,
   error: XCircle,
 };
-
-/* ------------------------------------------------------------------ */
-/*  Context                                                            */
-/* ------------------------------------------------------------------ */
-
-const ToastContext = createContext<ToastContextValue | null>(null);
-
-export function useToast(): ToastContextValue {
-  const ctx = useContext(ToastContext);
-  if (!ctx) {
-    throw new Error('useToast must be used within a <ToastProvider>');
-  }
-  return ctx;
-}
 
 /* ------------------------------------------------------------------ */
 /*  Single Toast                                                       */

@@ -1,19 +1,20 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { X, AlertCircle, Folder, FolderOpen, File, ChevronRight, ChevronDown } from 'lucide-react';
 import { formatBytes, formatSpeed } from '../useAria2';
-import type { Aria2Task } from '../useAria2';
+import type { Aria2File, Aria2Peer, Aria2ServerInfo, Aria2Task } from '../useAria2';
 import { getTaskName } from '../utils/taskUtils';
-import { useToast } from '../Toast';
+import { useToast, type ToastMessage } from '../toastContext';
 import { getApiUrl } from '../hooks/useApiUrl';
+import { apiFetch } from '../utils/api';
 
 interface TaskDetailsDrawerProps {
   selectedTask: Aria2Task | null | undefined;
   onClose: () => void;
-  taskPeers: any[];
-  taskServers: any[];
+  taskPeers: Aria2Peer[];
+  taskServers: Aria2ServerInfo[];
   retryTask: (task: Aria2Task) => void;
-  changeTaskOption: (gid: string, options: Record<string, string>) => Promise<any>;
-  getTaskOptions: (gid: string) => Promise<any>;
+  changeTaskOption: (gid: string, options: Record<string, string>) => Promise<unknown>;
+  getTaskOptions: (gid: string) => Promise<Record<string, string>>;
 }
 
 interface TreeNode {
@@ -22,10 +23,10 @@ interface TreeNode {
   isFolder: boolean;
   children: Record<string, TreeNode>;
   fileIndex?: number;
-  fileData?: any;
+  fileData?: Aria2File;
 }
 
-const buildFileTree = (files: any[]) => {
+const buildFileTree = (files: Aria2File[]) => {
   const root: TreeNode = { name: 'Root', path: '', isFolder: true, children: {} };
 
   files.forEach((file, index) => {
@@ -84,7 +85,7 @@ interface FileTreeNodeProps {
   node: TreeNode;
   verifyFileHash: (filePath: string) => void;
   hashStatuses: Record<string, { status: string; progress?: number; hash?: string; error?: string }>;
-  showToast: (toast: any) => void;
+  showToast: (toast: Omit<ToastMessage, 'id'>) => void;
 }
 
 function FileTreeNode({ node, verifyFileHash, hashStatuses, showToast }: FileTreeNodeProps) {
@@ -92,6 +93,7 @@ function FileTreeNode({ node, verifyFileHash, hashStatuses, showToast }: FileTre
 
   if (!node.isFolder) {
     const file = node.fileData;
+    if (!file) return null;
     const fLength = Number(file.length);
     const fCompleted = Number(file.completedLength);
     const fProgress = fLength > 0 ? Math.min(Math.round((fCompleted / fLength) * 100), 100) : 0;
@@ -206,20 +208,21 @@ export default function TaskDetailsDrawer({
 
   // Fetch task options when selected GID changes
   useEffect(() => {
-    if (selectedTask?.gid) {
-      setDlLimitInput('0');
-      setUlLimitInput('0');
-      getTaskOptions(selectedTask.gid)
-        .then((opts) => {
-          if (opts) {
-            setDlLimitInput(opts['max-download-limit'] || '0');
-            setUlLimitInput(opts['max-upload-limit'] || '0');
-          }
-        })
-        .catch((err) => {
-          console.error('Failed to load task options:', err);
-        });
-    }
+    const gid = selectedTask?.gid;
+    if (!gid) return;
+    let active = true;
+    getTaskOptions(gid)
+      .then((opts) => {
+        if (!active) return;
+        setDlLimitInput(opts?.['max-download-limit'] || '0');
+        setUlLimitInput(opts?.['max-upload-limit'] || '0');
+      })
+      .catch((err: unknown) => {
+        console.error('Failed to load task options:', err);
+      });
+    return () => {
+      active = false;
+    };
   }, [selectedTask?.gid, getTaskOptions]);
 
   const handleSaveOptions = async () => {
@@ -235,12 +238,13 @@ export default function TaskDetailsDrawer({
         title: 'Task Options Updated',
         message: 'Successfully updated speed limits for this task.',
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to update task speed limits.';
       console.error('Failed to save task options:', err);
       showToast({
         type: 'error',
         title: 'Update Failed',
-        message: err.message || 'Failed to update task speed limits.',
+        message: msg,
       });
     } finally {
       setIsSavingOptions(false);
@@ -251,46 +255,39 @@ export default function TaskDetailsDrawer({
   const hashPollIntervalsRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
   useEffect(() => {
+    const intervals = hashPollIntervalsRef.current;
     return () => {
       // Clear all active intervals when the drawer is closed / unmounted
-      Object.values(hashPollIntervalsRef.current).forEach(clearInterval);
+      Object.values(intervals).forEach(clearInterval);
     };
   }, []);
 
   const verifyFileHash = async (filePath: string) => {
     if (!filePath) return;
-    
+
     setHashStatuses(prev => ({
       ...prev,
       [filePath]: { status: 'starting', progress: 0 }
     }));
-    
+
     try {
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json'
-      };
-      if (secret) {
-        headers['Authorization'] = `Bearer ${secret}`;
-      }
-      
-      const res = await fetch(getApiUrl('file-hash'), {
+      const res = await apiFetch(getApiUrl('file-hash'), {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: filePath })
       });
-      
+
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || 'Failed to start hash check');
       }
-      
+
       const data = await res.json();
       setHashStatuses(prev => ({
         ...prev,
         [filePath]: data
       }));
-      
+
       if (hashPollIntervalsRef.current[filePath]) {
         clearInterval(hashPollIntervalsRef.current[filePath]);
         delete hashPollIntervalsRef.current[filePath];
@@ -298,16 +295,14 @@ export default function TaskDetailsDrawer({
 
       const pollInterval = setInterval(async () => {
         try {
-          const statusRes = await fetch(getApiUrl(`file-hash/status?path=${encodeURIComponent(filePath)}`), {
-            headers
-          });
+          const statusRes = await apiFetch(getApiUrl(`file-hash/status?path=${encodeURIComponent(filePath)}`));
           if (statusRes.ok) {
             const statusData = await statusRes.json();
             setHashStatuses(prev => ({
               ...prev,
               [filePath]: statusData
             }));
-            
+
             if (statusData.status === 'completed' || statusData.status === 'failed') {
               clearInterval(pollInterval);
               delete hashPollIntervalsRef.current[filePath];
@@ -316,18 +311,19 @@ export default function TaskDetailsDrawer({
             clearInterval(pollInterval);
             delete hashPollIntervalsRef.current[filePath];
           }
-        } catch (pollErr) {
+        } catch {
           clearInterval(pollInterval);
           delete hashPollIntervalsRef.current[filePath];
         }
       }, 1000);
 
       hashPollIntervalsRef.current[filePath] = pollInterval;
-      
-    } catch (err: any) {
+
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error occurred';
       setHashStatuses(prev => ({
         ...prev,
-        [filePath]: { status: 'failed', error: err.message || 'Error occurred' }
+        [filePath]: { status: 'failed', error: msg }
       }));
     }
   };
@@ -507,7 +503,7 @@ export default function TaskDetailsDrawer({
                     No active peer connections
                   </div>
                 ) : (
-                  taskPeers.map((peer: any, i: number) => (
+                  taskPeers.map((peer: Aria2Peer, i: number) => (
                     <div key={i} className="bg-page-bg border border-border-main rounded-lg p-3 flex justify-between items-center text-xs">
                       <div>
                         <span className="font-mono text-text-main block">{peer.ip}:{peer.port}</span>
@@ -532,7 +528,7 @@ export default function TaskDetailsDrawer({
                     No active server connection stats
                   </div>
                 ) : (
-                  taskServers.map((server: any, i: number) => (
+                  taskServers.map((server: Aria2ServerInfo, i: number) => (
                     <div key={i} className="bg-page-bg border border-border-main rounded-lg p-3 text-xs space-y-1">
                       <div className="font-mono text-text-main break-all">{server.uri}</div>
                       <div className="flex justify-between text-[10px] text-text-dim font-mono">
@@ -609,7 +605,7 @@ export default function TaskDetailsDrawer({
                 <div className="space-y-2">
                   <span className="text-[10px] text-text-dim font-mono uppercase font-bold tracking-wider px-2">Announce Trackers</span>
                   <div className="bg-page-bg border border-border-main rounded-lg divide-y divide-border-main max-h-60 overflow-y-auto">
-                    {selectedTask.bittorrent.announceList?.map((list: any[], i: number) => (
+                    {selectedTask.bittorrent.announceList?.map((list: string[], i: number) => (
                       <div key={i} className="p-2.5 font-mono text-[10px] text-text-dim break-all hover:bg-page-bg/25">
                         {list[0]}
                       </div>

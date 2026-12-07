@@ -3,12 +3,14 @@ import { Search, Flame, Film, Tv, Gamepad, ShieldAlert, ArrowDown, ExternalLink,
 import { formatBytes } from '../useAria2';
 import { useApiUrl } from '../hooks/useApiUrl';
 import { isTvShowName, resolveMediaDownloadDir } from '../utils/taskUtils';
-import type { ToastMessage } from '../Toast';
+import type { ToastMessage } from '../toastContext';
+import { apiFetch } from '../utils/api';
 
 interface SearchTorrentsPageProps {
   addUri: (uri: string, options?: Record<string, string>) => void;
   addTorrent?: (base64: string, options?: Record<string, string>) => void;
   showToast: (toast: Omit<ToastMessage, 'id'>) => void;
+  jackettPublicUrl?: string;
 }
 
 interface TorrentResult {
@@ -36,7 +38,7 @@ interface JackettStatus {
   totalIndexers?: number;
 }
 
-export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: SearchTorrentsPageProps) {
+export default function SearchTorrentsPage({ addUri, addTorrent, showToast, jackettPublicUrl }: SearchTorrentsPageProps) {
   const { getApiUrl } = useApiUrl();
   const [query, setQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<string>('all');
@@ -51,15 +53,11 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
   const [trendingGames, setTrendingGames] = useState<TorrentResult[]>([]);
   const [isLoadingTrending, setIsLoadingTrending] = useState(false);
 
-  // Helper to fetch authorization header
+  // Optional request headers (OMDb key only; auth uses session cookie)
   const getHeaders = useCallback(() => {
-    const secret = window.AriaZeroServerConfig?.rpcSecret || '';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (secret) {
-      headers['Authorization'] = `Bearer ${secret}`;
-    }
     const userOmdbKey = localStorage.getItem('ariazero_omdb_api_key');
     if (userOmdbKey) {
       headers['X-OMDb-API-Key'] = userOmdbKey;
@@ -71,7 +69,7 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
   const checkJackettStatus = useCallback(async () => {
     try {
       const url = getApiUrl('jackett-status');
-      const res = await fetch(url, { headers: getHeaders() });
+      const res = await apiFetch(url, { headers: getHeaders() });
       if (res.ok) {
         const data = await res.json();
         setJackettStatus(data);
@@ -87,7 +85,7 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
   const fetchTrendingCategory = useCallback(async (cat: string, force = false) => {
     try {
       const url = `${getApiUrl('trending')}?cat=${cat}${force ? '&force=true' : ''}`;
-      const res = await fetch(url, { headers: getHeaders() });
+      const res = await apiFetch(url, { headers: getHeaders() });
       if (res.ok) {
         const data = await res.json();
         return data.results || [];
@@ -113,19 +111,18 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
   }, [fetchTrendingCategory]);
 
   useEffect(() => {
-    const init = async () => {
+    void (async () => {
       const isRunning = await checkJackettStatus();
       if (isRunning) {
-        loadTrendingData();
+        await loadTrendingData();
       }
-    };
-    init();
+    })();
   }, [checkJackettStatus, loadTrendingData]);
 
   // Refresh trending data when Settings change (e.g. OMDb API Key updated)
   useEffect(() => {
     const handleSettingsChanged = () => {
-      loadTrendingData();
+      void loadTrendingData();
     };
     window.addEventListener('ariazero_settings_changed', handleSettingsChanged);
     return () => {
@@ -133,19 +130,28 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
     };
   }, [loadTrendingData]);
 
+  const getCategoryCode = (cat: string) => {
+    switch (cat) {
+      case 'movies': return '2000';
+      case 'tv': return '5000';
+      case 'games': return '4000';
+      case 'music': return '3000';
+      default: return '';
+    }
+  };
+
   // Perform search
-  const handleSearch = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!query.trim()) return;
+  const runSearch = useCallback(async (searchText: string, category: string) => {
+    if (!searchText.trim()) return;
 
     setIsSearching(true);
     try {
-      const categoryParam = activeCategory !== 'all' ? `&cat=${getCategoryCode(activeCategory)}` : '';
-      const url = `${getApiUrl('search')}?q=${encodeURIComponent(query.trim())}${categoryParam}`;
-      const res = await fetch(url, { headers: getHeaders() });
+      const categoryParam = category !== 'all' ? `&cat=${getCategoryCode(category)}` : '';
+      const url = `${getApiUrl('search')}?q=${encodeURIComponent(searchText.trim())}${categoryParam}`;
+      const res = await apiFetch(url, { headers: getHeaders() });
       if (res.ok) {
         const data = await res.json();
-         if (data.error) {
+        if (data.error) {
           showToast({ title: 'Search Error', message: data.error, type: 'error' });
           setSearchResults([]);
         } else {
@@ -160,24 +166,12 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
     } finally {
       setIsSearching(false);
     }
-  };
+  }, [getApiUrl, getHeaders, showToast]);
 
-  const getCategoryCode = (cat: string) => {
-    switch (cat) {
-      case 'movies': return '2000';
-      case 'tv': return '5000';
-      case 'games': return '4000';
-      case 'music': return '3000';
-      default: return '';
-    }
+  const handleSearch = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    void runSearch(query, activeCategory);
   };
-
-  // Trigger search on category change if query exists
-  useEffect(() => {
-    if (query.trim()) {
-      handleSearch();
-    }
-  }, [activeCategory]);
 
   // Sort and process results
   const sortedResults = React.useMemo(() => {
@@ -227,7 +221,7 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
       showToast({ title: 'Resolving Torrent', message: 'Resolving download link from tracker...', type: 'info' });
       try {
         const resolveUrl = `${getApiUrl('resolve-torrent')}?url=${encodeURIComponent(torrentUrl)}`;
-        const res = await fetch(resolveUrl, { headers: getHeaders() });
+        const res = await apiFetch(resolveUrl, { headers: getHeaders() });
         if (res.ok) {
           const data = await res.json();
           if (data.magnetUri) {
@@ -262,7 +256,7 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
       if (diffDays > 365) return `${Math.floor(diffDays / 365)} years ago`;
       if (diffDays > 30) return `${Math.floor(diffDays / 30)} months ago`;
       return `${diffDays} days ago`;
-    } catch (e) {
+    } catch {
       return '';
     }
   };
@@ -281,16 +275,22 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
           </p>
         </div>
 
-        {/* Jackett Dashboard Link */}
-        <a 
-          href="/jackett/" 
-          target="_blank" 
-          rel="noopener noreferrer"
-          className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-page-bg hover:bg-page-bg/80 text-text-main border border-border-main transition-all cursor-pointer self-start md:self-auto"
-        >
-          <ExternalLink className="w-3.5 h-3.5" />
-          Jackett Dashboard
-        </a>
+        {/* Jackett Dashboard Link (only when JACKETT_PUBLIC_URL is set) */}
+        {jackettPublicUrl ? (
+          <a
+            href={jackettPublicUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-page-bg hover:bg-page-bg/80 text-text-main border border-border-main transition-all cursor-pointer self-start md:self-auto"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            Jackett Dashboard
+          </a>
+        ) : (
+          <p className="text-[11px] text-text-dim self-start md:self-auto">
+            Đặt <code className="text-cyan-400">JACKETT_PUBLIC_URL</code> để hiển thị nút mở nhanh Jackett.
+          </p>
+        )}
       </div>
 
       {/* Warning if Jackett is not running or has no indexers */}
@@ -302,16 +302,22 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
             <p className="text-text-dim text-xs leading-relaxed">
               {jackettStatus.message || "Jackett search service is not currently running or cannot be contacted."}
             </p>
-            <div className="flex gap-3 pt-1">
-              <a 
-                href="/jackett/" 
-                target="_blank" 
-                rel="noopener noreferrer"
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/20 transition-all cursor-pointer"
-              >
-                Configure Jackett Service
-              </a>
-            </div>
+            {jackettPublicUrl ? (
+              <div className="flex gap-3 pt-1">
+                <a
+                  href={jackettPublicUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/20 transition-all cursor-pointer"
+                >
+                  Configure Jackett Service
+                </a>
+              </div>
+            ) : (
+              <p className="text-[11px] text-text-dim">
+                Mở trang quản trị Jackett (cổng <code className="text-cyan-400">9117</code> mặc định) để cấu hình indexer, hoặc đặt <code className="text-cyan-400">JACKETT_PUBLIC_URL</code> để liên kết trực tiếp tại đây.
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -350,7 +356,12 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
             ].map(cat => (
               <button
                 key={cat.id}
-                onClick={() => setActiveCategory(cat.id)}
+                onClick={() => {
+                  setActiveCategory(cat.id);
+                  if (query.trim()) {
+                    void runSearch(query, cat.id);
+                  }
+                }}
                 className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
                   activeCategory === cat.id
                     ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30'
@@ -383,7 +394,7 @@ export default function SearchTorrentsPage({ addUri, addTorrent, showToast }: Se
               <span className="text-xs text-text-dim">Sort by:</span>
               <select
                 value={sortField}
-                onChange={(e) => setSortField(e.target.value as any)}
+                onChange={(e) => setSortField(e.target.value as 'seeders' | 'size' | 'none')}
                 className="bg-sidebar-bg border border-border-main text-xs text-text-main rounded px-2 py-1 focus:outline-none focus:border-cyan-500"
               >
                 <option value="seeders">Seeders</option>

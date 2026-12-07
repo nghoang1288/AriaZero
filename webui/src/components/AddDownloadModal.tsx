@@ -10,13 +10,32 @@ interface AddDownloadModalProps {
   initialMode?: 'link' | 'torrent';
 }
 
-export default function AddDownloadModal({ 
-  isOpen, 
-  onClose, 
+export default function AddDownloadModal({
+  isOpen,
+  onClose,
   onSubmit,
   initialUris = '',
   initialMode = 'link',
 }: AddDownloadModalProps) {
+  if (!isOpen) return null;
+
+  return (
+    <AddDownloadModalContent
+      key={`${initialMode}:${initialUris}`}
+      onClose={onClose}
+      onSubmit={onSubmit}
+      initialUris={initialUris}
+      initialMode={initialMode}
+    />
+  );
+}
+
+function AddDownloadModalContent({
+  onClose,
+  onSubmit,
+  initialUris = '',
+  initialMode = 'link',
+}: Omit<AddDownloadModalProps, 'isOpen'>) {
   const [addMode, setAddMode] = useState<'link' | 'torrent'>(initialMode);
   const [newUris, setNewUris] = useState(initialUris);
   const [torrentFile, setTorrentFile] = useState<{ name: string; base64: string } | null>(null);
@@ -25,36 +44,26 @@ export default function AddDownloadModal({
   const [selectedUrls, setSelectedUrls] = useState<Record<string, boolean>>({});
   const [showBatchSelection, setShowBatchSelection] = useState(false);
 
-  // Sync initial values when modal opens & auto-check clipboard if empty
+  // Auto-check clipboard on modal mount if initialUris is empty
   useEffect(() => {
-    if (isOpen) {
-      setAddMode(initialMode);
-      setTorrentFile(null);
-      setExtractedUrls([]);
-      setSelectedUrls({});
-      setShowBatchSelection(false);
-
-      if (initialUris) {
-        setNewUris(initialUris);
-      } else {
-        setNewUris('');
-        // Auto-check clipboard on modal open
-        if (navigator?.clipboard?.readText) {
-          navigator.clipboard.readText().then((text) => {
-            if (text) {
-              const trimmed = text.trim();
-              const urls = parseDownloadUrls(trimmed);
-              if (urls.length > 0) {
-                setNewUris(urls.join('\n'));
-              }
-            }
-          }).catch(() => {
-            // Silently ignore clipboard permission errors
-          });
+    if (initialUris) return;
+    let active = true;
+    if (navigator?.clipboard?.readText) {
+      navigator.clipboard.readText().then((text) => {
+        if (!active || !text) return;
+        const trimmed = text.trim();
+        const urls = parseDownloadUrls(trimmed);
+        if (urls.length > 0) {
+          setNewUris(urls.join('\n'));
         }
-      }
+      }).catch(() => {
+        // Silently ignore clipboard permission errors
+      });
     }
-  }, [isOpen, initialMode, initialUris]);
+    return () => {
+      active = false;
+    };
+  }, [initialUris]);
 
   const handlePasteClipboard = async () => {
     try {
@@ -75,8 +84,6 @@ export default function AddDownloadModal({
 
   const hasGoogleDrive = useMemo(() => isGoogleDriveUrl(newUris), [newUris]);
   const parsedUrlsCount = useMemo(() => parseDownloadUrls(newUris).length, [newUris]);
-
-  if (!isOpen) return null;
 
   const extractUrls = () => {
     const unique = parseDownloadUrls(newUris);

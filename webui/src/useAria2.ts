@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { getTaskName } from './utils/taskUtils';
 import { getApiUrl } from './hooks/useApiUrl';
+import { apiFetch } from './utils/api';
 
 export { getTaskName };
 
@@ -25,8 +26,9 @@ export interface Aria2Task {
     };
     infoHash?: string;
     mode?: string;
-    announceList?: any[][];
+    announceList?: string[][];
   };
+  followedBy?: string[];
   connections?: string;
   numSeeders?: string;
   errorCode?: string;
@@ -36,12 +38,59 @@ export interface Aria2Task {
   numPieces?: string;
 }
 
+export interface Aria2Peer {
+  peerId?: string;
+  ip?: string;
+  port?: string;
+  bitfield?: string;
+  amChoking?: string;
+  peerChoking?: string;
+  downloadSpeed?: string;
+  uploadSpeed?: string;
+  seeding?: string;
+}
+
+export interface Aria2ServerInfo {
+  uri?: string;
+  currentUri?: string;
+  currentConnections?: number | string;
+  downloadSpeed?: string;
+  index?: string;
+  servers?: {
+    uri?: string;
+    currentUri?: string;
+    downloadSpeed?: string;
+  }[];
+}
+
 export interface Aria2GlobalStat {
   downloadSpeed: string;
   uploadSpeed: string;
   numActive: string;
   numWaiting: string;
   numStopped: string;
+}
+
+export type DisconnectReason = 'aria2_restarting' | 'network' | null;
+
+export interface Aria2Event {
+  id: string;
+  type: 'complete' | 'error' | 'start' | 'pause' | 'stop';
+  gid: string;
+  timestamp: number;
+}
+
+interface RpcErrorPayload {
+  code?: number;
+  message?: string;
+}
+
+interface RpcResponse {
+  id?: string;
+  result?: unknown;
+  error?: RpcErrorPayload;
+  method?: string;
+  params?: { gid?: string }[];
 }
 
 export function formatSpeed(bytesPerSec: number | string): string {
@@ -69,7 +118,7 @@ export function formatETA(completed: string, total: string, speed: string): stri
   if (isNaN(c) || isNaN(t) || isNaN(s) || s <= 0 || c >= t) return '--';
   const remainingBytes = t - c;
   const seconds = Math.ceil(remainingBytes / s);
-  
+
   if (seconds >= 3600 * 24) {
     const days = Math.floor(seconds / (3600 * 24));
     return `${days}d`;
@@ -87,35 +136,19 @@ export function formatETA(completed: string, total: string, speed: string): stri
   return `${seconds}s`;
 }
 
-declare global {
-  interface Window {
-    AriaZeroServerConfig?: {
-      rpcSecret?: string;
-      rpcSecretRequired?: boolean;
-    };
-  }
+export interface UseAria2Options {
+  onUnauthorized?: () => void;
 }
 
-// Wait for config.js to load (it is injected dynamically)
-function getRpcSecret(): string {
-  return window.AriaZeroServerConfig?.rpcSecret || localStorage.getItem('ariazero_rpc_secret') || '';
-}
-
-export interface Aria2Event {
-  id: string;
-  type: 'complete' | 'error' | 'start' | 'pause' | 'stop';
-  gid: string;
-  timestamp: number;
-}
-
-export function useAria2() {
+export function useAria2(options?: UseAria2Options) {
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [disconnectReason, setDisconnectReason] = useState<DisconnectReason>(null);
   const [globalStat, setGlobalStat] = useState<Aria2GlobalStat>({
     downloadSpeed: '0',
     uploadSpeed: '0',
     numActive: '0',
     numWaiting: '0',
-    numStopped: '0'
+    numStopped: '0',
   });
   const [activeTasks, setActiveTasks] = useState<Aria2Task[]>([]);
   const [waitingTasks, setWaitingTasks] = useState<Aria2Task[]>([]);
@@ -123,60 +156,56 @@ export function useAria2() {
   const [globalOptions, setGlobalOptions] = useState<Record<string, string>>({});
   const [events, setEvents] = useState<Aria2Event[]>([]);
 
+  const [selectedGid, setSelectedGid] = useState<string | null>(null);
+  const [taskPeers, setTaskPeers] = useState<Aria2Peer[]>([]);
+  const [taskServers, setTaskServers] = useState<Aria2ServerInfo[]>([]);
+  const [speedHistory, setSpeedHistory] = useState<{ down: number[]; up: number[] }>({ down: [], up: [] });
+  const [reconnectCountdown, setReconnectCountdown] = useState<number | null>(null);
+
+  const onUnauthorizedRef = useRef<(() => void) | undefined>(options?.onUnauthorized);
+  useEffect(() => {
+    onUnauthorizedRef.current = options?.onUnauthorized;
+  }, [options?.onUnauthorized]);
+
   const fetchHistory = useCallback(async () => {
     try {
-      const secret = getRpcSecret();
-      const headers: Record<string, string> = {};
-      if (secret) {
-        headers['Authorization'] = `Bearer ${secret}`;
-      }
-      const res = await fetch(getApiUrl('history'), { headers });
+      const res = await apiFetch(getApiUrl('history'));
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as Aria2Task[];
         setStoppedTasks(data || []);
         return data;
-      } else {
-        console.error('Failed to fetch history:', res.statusText);
       }
+      console.error('Failed to fetch history:', res.statusText);
     } catch (err) {
       console.error('Error fetching history:', err);
     }
+    return undefined;
   }, []);
 
-  const deleteHistoryTask = useCallback(async (gid: string) => {
-    try {
-      const secret = getRpcSecret();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json'
-      };
-      if (secret) {
-        headers['Authorization'] = `Bearer ${secret}`;
+  const deleteHistoryTask = useCallback(
+    async (gid: string) => {
+      try {
+        const res = await apiFetch(getApiUrl('history/delete'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ gid }),
+        });
+        if (res.ok) {
+          await fetchHistory();
+        } else {
+          console.error('Failed to delete history task:', res.statusText);
+        }
+      } catch (err) {
+        console.error('Error deleting history task:', err);
       }
-      const res = await fetch(getApiUrl('history/delete'), {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ gid })
-      });
-      if (res.ok) {
-        await fetchHistory();
-      } else {
-        console.error('Failed to delete history task:', res.statusText);
-      }
-    } catch (err) {
-      console.error('Error deleting history task:', err);
-    }
-  }, [fetchHistory]);
+    },
+    [fetchHistory],
+  );
 
   const clearHistoryTasks = useCallback(async () => {
     try {
-      const secret = getRpcSecret();
-      const headers: Record<string, string> = {};
-      if (secret) {
-        headers['Authorization'] = `Bearer ${secret}`;
-      }
-      const res = await fetch(getApiUrl('history/clear'), {
+      const res = await apiFetch(getApiUrl('history/clear'), {
         method: 'POST',
-        headers
       });
       if (res.ok) {
         await fetchHistory();
@@ -189,81 +218,74 @@ export function useAria2() {
   }, [fetchHistory]);
 
   useEffect(() => {
-    fetchHistory();
-    const timer = setInterval(fetchHistory, 4000);
+    void (async () => {
+      await fetchHistory();
+    })();
+    const timer = setInterval(() => {
+      void fetchHistory();
+    }, 4000);
     return () => clearInterval(timer);
   }, [fetchHistory]);
 
-  // Task details and speed history states
-  const [selectedGid, setSelectedGid] = useState<string | null>(null);
-  const [taskPeers, setTaskPeers] = useState<any[]>([]);
-  const [taskServers, setTaskServers] = useState<any[]>([]);
-  const [speedHistory, setSpeedHistory] = useState<{ down: number[]; up: number[] }>({ down: [], up: [] });
-  const [reconnectCountdown, setReconnectCountdown] = useState<number | null>(null);
-
   const selectedGidRef = useRef<string | null>(null);
-
   useEffect(() => {
     selectedGidRef.current = selectedGid;
-    if (!selectedGid) {
-      setTaskPeers([]);
-      setTaskServers([]);
-    }
   }, [selectedGid]);
 
   const socketRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptsRef = useRef(0);
-  const countdownIntervalRef = useRef<any>(null);
-  const pollTimeoutRef = useRef<any>(null);
-  const pendingRequestsRef = useRef<Map<string, { resolve: (val: any) => void; reject: (err: any) => void }>>(new Map());
+  const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingRequestsRef = useRef<Map<string, { resolve: (val: unknown) => void; reject: (err: unknown) => void }>>(
+    new Map(),
+  );
 
-  // Use refs for callbacks to avoid stale closures in setInterval / setTimeout
-  const sendRpcRef = useRef<(method: string, params: any[], id: string) => void>(() => {});
-  const sendBatchRpcRef = useRef<(requests: { method: string; params?: any[]; id: string }[]) => void>(() => {});
+  const sendRpcRef = useRef<(method: string, params: unknown[], id: string) => void>(() => {});
+  const sendBatchRpcRef = useRef<(requests: { method: string; params?: unknown[]; id: string }[]) => void>(() => {});
+  const connectRef = useRef<() => void>(() => {});
+  const scheduleNextRef = useRef<() => void>(() => {});
 
-  // Always read rpcSecret fresh to avoid stale closure from async config.js load
-  const sendRpc = useCallback((method: string, params: any[] = [], id: string) => {
+  const sendRpc = useCallback((method: string, params: unknown[] = [], id: string) => {
     if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-      const secret = getRpcSecret();
       const payload = {
         jsonrpc: '2.0',
         id,
         method,
-        params: secret ? [`token:${secret}`, ...params] : params
+        params,
       };
       socketRef.current.send(JSON.stringify(payload));
     }
   }, []);
 
-  const sendBatchRpc = useCallback((requests: { method: string; params?: any[]; id: string }[]) => {
+  const sendBatchRpc = useCallback((requests: { method: string; params?: unknown[]; id: string }[]) => {
     if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-      const secret = getRpcSecret();
-      const payload = requests.map(r => ({
+      const payload = requests.map((r) => ({
         jsonrpc: '2.0',
         id: r.id,
         method: r.method,
-        params: secret ? [`token:${secret}`, ...(r.params || [])] : (r.params || [])
+        params: r.params || [],
       }));
       socketRef.current.send(JSON.stringify(payload));
     }
   }, []);
 
-  // Keep refs updated
-  sendRpcRef.current = sendRpc;
-  sendBatchRpcRef.current = sendBatchRpc;
+  useEffect(() => {
+    sendRpcRef.current = sendRpc;
+    sendBatchRpcRef.current = sendBatchRpc;
+  }, [sendRpc, sendBatchRpc]);
 
   const fetchGlobalOptions = useCallback(() => {
     sendRpcRef.current('aria2.getGlobalOption', [], 'getGlobalOption');
   }, []);
 
-  const updateGlobalOptions = useCallback((options: Record<string, string>) => {
-    sendRpcRef.current('aria2.changeGlobalOption', [options], 'changeGlobalOption');
-    // Refresh options after a short delay
+  const updateGlobalOptions = useCallback((opts: Record<string, string>) => {
+    sendRpcRef.current('aria2.changeGlobalOption', [opts], 'changeGlobalOption');
     setTimeout(() => sendRpcRef.current('aria2.getGlobalOption', [], 'getGlobalOption'), 500);
   }, []);
 
-  const handleSingleResponse = useCallback((res: any) => {
+  const handleSingleResponse = useCallback((res: RpcResponse) => {
     if (res.error) {
       console.error('RPC Error:', res.error);
       return;
@@ -272,30 +294,67 @@ export function useAria2() {
     const result = res.result;
 
     if (id === 'globalStat') {
-      setGlobalStat(result);
-      const dl = Number(result.downloadSpeed) || 0;
-      const ul = Number(result.uploadSpeed) || 0;
-      setSpeedHistory(prev => ({
+      const stat = result as Aria2GlobalStat;
+      setGlobalStat(stat);
+      const dl = Number(stat.downloadSpeed) || 0;
+      const ul = Number(stat.uploadSpeed) || 0;
+      setSpeedHistory((prev) => ({
         down: [...prev.down, dl].slice(-60),
-        up: [...prev.up, ul].slice(-60)
+        up: [...prev.up, ul].slice(-60),
       }));
     } else if (id === 'active') {
-      setActiveTasks(result || []);
+      setActiveTasks((result as Aria2Task[]) || []);
     } else if (id === 'waiting') {
-      setWaitingTasks(result || []);
+      setWaitingTasks((result as Aria2Task[]) || []);
     } else if (id === 'stopped') {
       // Handled by persistent history API
     } else if (id === 'getGlobalOption') {
-      setGlobalOptions(result || {});
+      setGlobalOptions((result as Record<string, string>) || {});
     } else if (id === 'getPeers') {
-      setTaskPeers(result || []);
+      setTaskPeers((result as Aria2Peer[]) || []);
     } else if (id === 'getServers') {
-      setTaskServers(result || []);
+      setTaskServers((result as Aria2ServerInfo[]) || []);
     }
   }, []);
 
+  const handleAria2Notification = useCallback(
+    (msg: RpcResponse) => {
+      const method = msg.method || '';
+      const gid = msg.params?.[0]?.gid;
+      if (!gid) return;
+
+      const typeMap: Record<string, Aria2Event['type']> = {
+        'aria2.onDownloadComplete': 'complete',
+        'aria2.onDownloadError': 'error',
+        'aria2.onDownloadStart': 'start',
+        'aria2.onDownloadPause': 'pause',
+        'aria2.onDownloadStop': 'stop',
+        'aria2.onBtDownloadComplete': 'complete',
+      };
+
+      const eventType = typeMap[method];
+      if (eventType) {
+        const event: Aria2Event = {
+          id: Date.now().toString(36) + Math.random().toString(36).slice(2),
+          type: eventType,
+          gid,
+          timestamp: Date.now(),
+        };
+        setEvents((prev) => [...prev, event]);
+        if (eventType === 'complete' || eventType === 'error' || eventType === 'stop') {
+          void fetchHistory();
+        }
+      }
+    },
+    [fetchHistory],
+  );
+
   const cleanup = useCallback(() => {
     if (socketRef.current) {
+      socketRef.current.onclose = null;
+      socketRef.current.onerror = null;
+      socketRef.current.onmessage = null;
+      socketRef.current.onopen = null;
       socketRef.current.close();
       socketRef.current = null;
     }
@@ -320,15 +379,40 @@ export function useAria2() {
     setReconnectCountdown(null);
   }, []);
 
+  const scheduleReconnect = useCallback(() => {
+    if (unmountedRef.current) return;
+    reconnectAttemptsRef.current++;
+    const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 30000);
+    let secondsLeft = Math.round(delay / 1000);
+    setReconnectCountdown(secondsLeft);
+
+    if (countdownIntervalRef.current) {
+      clearInterval(countdownIntervalRef.current);
+    }
+    countdownIntervalRef.current = setInterval(() => {
+      secondsLeft--;
+      if (secondsLeft <= 0) {
+        if (countdownIntervalRef.current) {
+          clearInterval(countdownIntervalRef.current);
+          countdownIntervalRef.current = null;
+        }
+        setReconnectCountdown(null);
+      } else {
+        setReconnectCountdown(secondsLeft);
+      }
+    }, 1000);
+
+    reconnectTimeoutRef.current = setTimeout(() => {
+      connectRef.current();
+    }, delay);
+  }, []);
+
   const connect = useCallback(() => {
     cleanup();
     setStatus('connecting');
 
-    // Build URL dynamically based on location
-    const host = location.hostname;
-    const port = location.port === '5173' ? '16980' : (location.port || (location.protocol === 'https:' ? '443' : '80'));
     const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${protocol}://${host}:${port}/jsonrpc`;
+    const wsUrl = `${protocol}://${location.host}/jsonrpc`;
 
     try {
       const socket = new WebSocket(wsUrl);
@@ -336,22 +420,21 @@ export function useAria2() {
 
       socket.onopen = () => {
         setStatus('connected');
+        setDisconnectReason(null);
         reconnectAttemptsRef.current = 0;
         setReconnectCountdown(null);
         if (countdownIntervalRef.current) {
           clearInterval(countdownIntervalRef.current);
           countdownIntervalRef.current = null;
         }
-        // Initial fetch of global options once
         sendRpcRef.current('aria2.getGlobalOption', [], 'getGlobalOption');
       };
 
-      socket.onmessage = (event) => {
+      socket.onmessage = (event: MessageEvent<string>) => {
         try {
-          const res = JSON.parse(event.data);
-          // Handle both batch and single responses, and aria2 notifications
-          if (Array.isArray(res)) {
-            res.forEach(r => {
+          const parsed = JSON.parse(event.data) as RpcResponse | RpcResponse[];
+          if (Array.isArray(parsed)) {
+            parsed.forEach((r) => {
               if (r.id && pendingRequestsRef.current.has(r.id)) {
                 const promiseCallbacks = pendingRequestsRef.current.get(r.id);
                 if (promiseCallbacks) {
@@ -363,18 +446,18 @@ export function useAria2() {
               handleSingleResponse(r);
             });
           } else {
-            if (res.id && pendingRequestsRef.current.has(res.id)) {
-              const promiseCallbacks = pendingRequestsRef.current.get(res.id);
+            if (parsed.id && pendingRequestsRef.current.has(parsed.id)) {
+              const promiseCallbacks = pendingRequestsRef.current.get(parsed.id);
               if (promiseCallbacks) {
-                if (res.error) promiseCallbacks.reject(res.error);
-                else promiseCallbacks.resolve(res.result);
-                pendingRequestsRef.current.delete(res.id);
+                if (parsed.error) promiseCallbacks.reject(parsed.error);
+                else promiseCallbacks.resolve(parsed.result);
+                pendingRequestsRef.current.delete(parsed.id);
               }
             }
-            if (res.method) {
-              handleAria2Notification(res);
-            } else if (res.id) {
-              handleSingleResponse(res);
+            if (parsed.method) {
+              handleAria2Notification(parsed);
+            } else if (parsed.id) {
+              handleSingleResponse(parsed);
             }
           }
         } catch (e) {
@@ -382,41 +465,34 @@ export function useAria2() {
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (event: CloseEvent) => {
         setStatus('disconnected');
         if (pollTimeoutRef.current) {
           clearTimeout(pollTimeoutRef.current);
           pollTimeoutRef.current = null;
         }
 
-        // Reject all pending RPC requests to prevent memory leak and hanging promises
         pendingRequestsRef.current.forEach(({ reject }) => {
           reject(new Error('WebSocket connection closed'));
         });
         pendingRequestsRef.current.clear();
-        
-        reconnectAttemptsRef.current++;
-        const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 30000);
-        let secondsLeft = Math.round(delay / 1000);
-        setReconnectCountdown(secondsLeft);
 
-        if (countdownIntervalRef.current) {
-          clearInterval(countdownIntervalRef.current);
+        if (unmountedRef.current) return;
+
+        if (event.code === 4401) {
+          setDisconnectReason(null);
+          setReconnectCountdown(null);
+          onUnauthorizedRef.current?.();
+          return;
         }
-        countdownIntervalRef.current = setInterval(() => {
-          secondsLeft--;
-          if (secondsLeft <= 0) {
-            clearInterval(countdownIntervalRef.current);
-            countdownIntervalRef.current = null;
-            setReconnectCountdown(null);
-          } else {
-            setReconnectCountdown(secondsLeft);
-          }
-        }, 1000);
 
-        reconnectTimeoutRef.current = setTimeout(() => {
-          connect();
-        }, delay) as unknown as number;
+        if (event.code === 1011) {
+          setDisconnectReason('aria2_restarting');
+        } else {
+          setDisconnectReason('network');
+        }
+
+        scheduleReconnect();
       };
 
       socket.onerror = (e) => {
@@ -426,47 +502,34 @@ export function useAria2() {
     } catch (e) {
       console.error('Failed to initiate WebSocket:', e);
       setStatus('disconnected');
-      
-      reconnectAttemptsRef.current++;
-      const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 30000);
-      let secondsLeft = Math.round(delay / 1000);
-      setReconnectCountdown(secondsLeft);
-
-      if (countdownIntervalRef.current) {
-        clearInterval(countdownIntervalRef.current);
-      }
-      countdownIntervalRef.current = setInterval(() => {
-        secondsLeft--;
-        if (secondsLeft <= 0) {
-          clearInterval(countdownIntervalRef.current);
-          countdownIntervalRef.current = null;
-          setReconnectCountdown(null);
-        } else {
-          setReconnectCountdown(secondsLeft);
-        }
-      }, 1000);
-
-      reconnectTimeoutRef.current = setTimeout(() => {
-        connect();
-      }, delay) as unknown as number;
+      setDisconnectReason('network');
+      scheduleReconnect();
     }
-  }, [cleanup, handleSingleResponse]);
+  }, [cleanup, handleAria2Notification, handleSingleResponse, scheduleReconnect]);
 
   useEffect(() => {
-    connect();
+    connectRef.current = connect;
+  }, [connect]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    void Promise.resolve().then(() => {
+      if (!unmountedRef.current) {
+        connectRef.current();
+      }
+    });
     return () => {
+      unmountedRef.current = true;
       cleanup();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [cleanup]);
 
-  // Polling logic
   const poll = useCallback(() => {
     if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-      const reqs: { method: string; id: string; params?: any[] }[] = [
+      const reqs: { method: string; id: string; params?: unknown[] }[] = [
         { method: 'aria2.getGlobalStat', id: 'globalStat' },
         { method: 'aria2.tellActive', id: 'active' },
-        { method: 'aria2.tellWaiting', params: [0, 1000], id: 'waiting' }
+        { method: 'aria2.tellWaiting', params: [0, 1000], id: 'waiting' },
       ];
       if (selectedGidRef.current) {
         reqs.push({ method: 'aria2.getPeers', params: [selectedGidRef.current], id: 'getPeers' });
@@ -497,11 +560,14 @@ export function useAria2() {
 
     pollTimeoutRef.current = setTimeout(() => {
       poll();
-      scheduleNext();
+      scheduleNextRef.current();
     }, delay);
   }, [status, poll]);
 
-  // Start/reschedule polling on connection status changes
+  useEffect(() => {
+    scheduleNextRef.current = scheduleNext;
+  }, [scheduleNext]);
+
   useEffect(() => {
     if (status === 'connected') {
       poll();
@@ -514,7 +580,6 @@ export function useAria2() {
     };
   }, [status, poll, scheduleNext]);
 
-  // Reschedule immediately on visibility changes
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (status === 'connected') {
@@ -527,14 +592,12 @@ export function useAria2() {
     };
   }, [status, scheduleNext]);
 
-  // Reschedule immediately on active task transitions
   useEffect(() => {
     if (status === 'connected') {
       scheduleNext();
     }
   }, [hasActiveTasks, status, scheduleNext]);
 
-  // Reschedule immediately if selected task details are required
   useEffect(() => {
     if (status === 'connected' && selectedGid) {
       poll();
@@ -542,9 +605,8 @@ export function useAria2() {
     }
   }, [selectedGid, status, poll, scheduleNext]);
 
-  // Helper to create timeout-protected RPC promises to avoid memory leaks
-  const createRpcPromise = useCallback((id: string, sendFn: () => void) => {
-    return new Promise<any>((resolve, reject) => {
+  const createRpcPromise = useCallback(<T = unknown>(id: string, sendFn: () => void) => {
+    return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (pendingRequestsRef.current.has(id)) {
           pendingRequestsRef.current.delete(id);
@@ -555,119 +617,115 @@ export function useAria2() {
       pendingRequestsRef.current.set(id, {
         resolve: (val) => {
           clearTimeout(timer);
-          resolve(val);
+          resolve(val as T);
         },
         reject: (err) => {
           clearTimeout(timer);
           reject(err);
-        }
+        },
       });
       sendFn();
     });
   }, []);
 
-  // User Actions (Promise-based with auto-cleanup timeout)
-  const addUri = useCallback((uri: string, options?: Record<string, string>) => {
-    const id = `action_addUri_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      sendRpcRef.current('aria2.addUri', [[uri], options || {}], id);
-    });
-  }, [createRpcPromise]);
+  const addUri = useCallback(
+    (uri: string, uriOptions?: Record<string, string>) => {
+      const id = `action_addUri_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise(id, () => {
+        sendRpcRef.current('aria2.addUri', [[uri], uriOptions || {}], id);
+      });
+    },
+    [createRpcPromise],
+  );
 
-  const changeTaskOption = useCallback((gid: string, options: Record<string, string>) => {
-    const id = `action_changeOption_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      sendRpcRef.current('aria2.changeOption', [gid, options], id);
-    });
-  }, [createRpcPromise]);
+  const changeTaskOption = useCallback(
+    (gid: string, taskOptions: Record<string, string>) => {
+      const id = `action_changeOption_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise(id, () => {
+        sendRpcRef.current('aria2.changeOption', [gid, taskOptions], id);
+      });
+    },
+    [createRpcPromise],
+  );
 
-  const getTaskOptions = useCallback((gid: string) => {
-    const id = `action_getOption_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      sendRpcRef.current('aria2.getOption', [gid], id);
-    });
-  }, [createRpcPromise]);
+  const getTaskOptions = useCallback(
+    (gid: string) => {
+      const id = `action_getOption_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise<Record<string, string>>(id, () => {
+        sendRpcRef.current('aria2.getOption', [gid], id);
+      });
+    },
+    [createRpcPromise],
+  );
 
-  const addTorrent = useCallback((base64: string, options?: Record<string, string>) => {
-    const id = `action_addTorrent_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      const params = options && Object.keys(options).length > 0 ? [base64, [], options] : [base64];
-      sendRpcRef.current('aria2.addTorrent', params, id);
-    });
-  }, [createRpcPromise]);
+  const addTorrent = useCallback(
+    (base64: string, torrentOptions?: Record<string, string>) => {
+      const id = `action_addTorrent_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise(id, () => {
+        const params =
+          torrentOptions && Object.keys(torrentOptions).length > 0 ? [base64, [], torrentOptions] : [base64];
+        sendRpcRef.current('aria2.addTorrent', params, id);
+      });
+    },
+    [createRpcPromise],
+  );
 
-  const pauseTask = useCallback((gid: string) => {
-    const id = `action_pause_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      sendRpcRef.current('aria2.pause', [gid], id);
-    });
-  }, [createRpcPromise]);
+  const pauseTask = useCallback(
+    (gid: string) => {
+      const id = `action_pause_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise(id, () => {
+        sendRpcRef.current('aria2.pause', [gid], id);
+      });
+    },
+    [createRpcPromise],
+  );
 
-  const resumeTask = useCallback((gid: string) => {
-    const id = `action_unpause_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      sendRpcRef.current('aria2.unpause', [gid], id);
-    });
-  }, [createRpcPromise]);
+  const resumeTask = useCallback(
+    (gid: string) => {
+      const id = `action_unpause_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise(id, () => {
+        sendRpcRef.current('aria2.unpause', [gid], id);
+      });
+    },
+    [createRpcPromise],
+  );
 
-  const removeTask = useCallback((gid: string, taskStatus: string) => {
-    const id = `action_remove_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    return createRpcPromise(id, () => {
-      if (taskStatus === 'active' || taskStatus === 'waiting' || taskStatus === 'paused') {
-        sendRpcRef.current('aria2.forceRemove', [gid], id);
-      } else {
-        sendRpcRef.current('aria2.removeDownloadResult', [gid], id);
-      }
-    });
-  }, [createRpcPromise]);
+  const removeTask = useCallback(
+    (gid: string, taskStatus: string) => {
+      const id = `action_remove_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      return createRpcPromise(id, () => {
+        if (taskStatus === 'active' || taskStatus === 'waiting' || taskStatus === 'paused') {
+          sendRpcRef.current('aria2.forceRemove', [gid], id);
+        } else {
+          sendRpcRef.current('aria2.removeDownloadResult', [gid], id);
+        }
+      });
+    },
+    [createRpcPromise],
+  );
 
   const clearStopped = useCallback(() => {
     const id = `action_purge_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    clearHistoryTasks();
+    void clearHistoryTasks();
     return createRpcPromise(id, () => {
       sendRpcRef.current('aria2.purgeDownloadResult', [], id);
     });
   }, [clearHistoryTasks, createRpcPromise]);
 
-  const handleAria2Notification = useCallback((msg: any) => {
-    const method = msg.method as string;
-    const gid = msg.params?.[0]?.gid as string;
-    if (!gid) return;
-
-    const typeMap: Record<string, Aria2Event['type']> = {
-      'aria2.onDownloadComplete': 'complete',
-      'aria2.onDownloadError': 'error',
-      'aria2.onDownloadStart': 'start',
-      'aria2.onDownloadPause': 'pause',
-      'aria2.onDownloadStop': 'stop',
-      'aria2.onBtDownloadComplete': 'complete',
-    };
-
-    const eventType = typeMap[method];
-    if (eventType) {
-      const event: Aria2Event = {
-        id: Date.now().toString(36) + Math.random().toString(36).slice(2),
-        type: eventType,
-        gid,
-        timestamp: Date.now(),
-      };
-      setEvents(prev => [...prev, event]);
-      if (eventType === 'complete' || eventType === 'error' || eventType === 'stop') {
-        fetchHistory();
-      }
-    }
-  }, [fetchHistory]);
-
   const acknowledgeEvent = useCallback((eventId: string) => {
-    setEvents(prev => prev.filter(e => e.id !== eventId));
+    setEvents((prev) => prev.filter((e) => e.id !== eventId));
   }, []);
 
   const clearEvents = useCallback(() => {
     setEvents([]);
   }, []);
 
+  const visibleTaskPeers = selectedGid ? taskPeers : [];
+  const visibleTaskServers = selectedGid ? taskServers : [];
+
   return {
     status,
+    disconnectReason,
     globalStat,
     activeTasks,
     waitingTasks,
@@ -675,8 +733,8 @@ export function useAria2() {
     globalOptions,
     events,
     selectedGid,
-    taskPeers,
-    taskServers,
+    taskPeers: visibleTaskPeers,
+    taskServers: visibleTaskServers,
     speedHistory,
     reconnectCountdown,
     setSelectedGid,
@@ -695,6 +753,6 @@ export function useAria2() {
     clearEvents,
     fetchHistory,
     deleteHistoryTask,
-    clearHistoryTasks
+    clearHistoryTasks,
   };
 }

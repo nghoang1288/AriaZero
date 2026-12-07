@@ -18,14 +18,30 @@ import {
   FileText,
   Box,
   AlertCircle,
-  Settings
+  Settings,
+  LogOut,
+  RefreshCw,
 } from 'lucide-react';
 import { useAria2, formatBytes, formatSpeed } from './useAria2';
-import type { Aria2Task, Aria2GlobalStat } from './useAria2';
+import type {
+  Aria2Task,
+  Aria2GlobalStat,
+  Aria2Peer,
+  Aria2ServerInfo,
+  Aria2Event,
+  DisconnectReason,
+} from './useAria2';
 import SettingsPanel from './SettingsPanel';
-import { SmartDownloadProvider, useSmartDownload } from './SmartDownload';
-import { useToast } from './Toast';
+import { SmartDownloadProvider } from './SmartDownload';
+import { useSmartDownload } from './smartDownloadContext';
+import { useToast } from './toastContext';
 import { useApiUrl } from './hooks/useApiUrl';
+import {
+  apiFetch,
+  setUnauthorizedHandler,
+  type AppConfigResponse,
+  type AuthMeResponse,
+} from './utils/api';
 import { 
   getTaskName, 
   getFileExtension,
@@ -53,10 +69,169 @@ import DashboardPage from './components/DashboardPage';
 import DownloadsPage from './components/DownloadsPage';
 import Sparkline from './components/Sparkline';
 import SearchTorrentsPage from './components/SearchTorrentsPage';
+import LoginPage from './components/LoginPage';
+
+const DEFAULT_APP_CONFIG: AppConfigResponse = {
+  version: 'v1.0.0',
+  features: { search: false },
+  jackettPublicUrl: '',
+};
 
 function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    return (localStorage.getItem('ariazero_theme') as 'dark' | 'light') || 'dark';
+  });
+  const [authStatus, setAuthStatus] = useState<'loading' | 'unauthenticated' | 'authenticated'>('loading');
+  const [authEnabled, setAuthEnabled] = useState(true);
+  const [username, setUsername] = useState('');
+  const [appConfig, setAppConfig] = useState<AppConfigResponse>(DEFAULT_APP_CONFIG);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      localStorage.setItem('ariazero_theme', next);
+      return next;
+    });
+  }, []);
+
+  const handleUnauthorized = useCallback(() => {
+    setAuthStatus((prev) => (prev === 'unauthenticated' ? prev : 'unauthenticated'));
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(handleUnauthorized);
+    return () => setUnauthorizedHandler(null);
+  }, [handleUnauthorized]);
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const cfgRes = await apiFetch('/api/config', { skipAuthRedirect: true });
+      if (cfgRes.ok) {
+        const cfgData = (await cfgRes.json()) as Partial<AppConfigResponse>;
+        setAppConfig({
+          version: cfgData.version || 'v1.0.0',
+          features: {
+            search: Boolean(cfgData.features?.search),
+          },
+          jackettPublicUrl: cfgData.jackettPublicUrl || '',
+        });
+      }
+    } catch {
+      // Keep safe defaults
+    }
+  }, []);
+
+  const checkSessionAndConfig = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/auth/me', { skipAuthRedirect: true });
+      if (!res.ok) {
+        setAuthStatus('unauthenticated');
+        return;
+      }
+      const me = (await res.json()) as AuthMeResponse;
+      setAuthEnabled(me.authEnabled);
+      if (!me.authenticated) {
+        setUsername('');
+        setAuthStatus('unauthenticated');
+        return;
+      }
+      setUsername(me.username || 'admin');
+      await loadConfig();
+      setAuthStatus('authenticated');
+    } catch {
+      setAuthStatus('unauthenticated');
+    }
+  }, [loadConfig]);
+
+  useEffect(() => {
+    void (async () => {
+      await checkSessionAndConfig();
+    })();
+  }, [checkSessionAndConfig]);
+
+  const handleLoginSuccess = useCallback(
+    async (loggedUser: string) => {
+      setUsername(loggedUser);
+      await checkSessionAndConfig();
+    },
+    [checkSessionAndConfig],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST', skipAuthRedirect: true });
+    } catch {
+      // Ignore network error during logout
+    } finally {
+      setUsername('');
+      setAuthStatus('unauthenticated');
+    }
+  }, []);
+
+  if (authStatus === 'loading') {
+    return (
+      <div
+        className={`min-h-screen flex items-center justify-center font-sans ${
+          theme === 'light' ? 'theme-light bg-page-bg text-text-main' : 'bg-page-bg text-text-main'
+        }`}
+      >
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+          <p className="text-xs text-text-dim font-medium">Đang kiểm tra phiên đăng nhập...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus === 'unauthenticated') {
+    return (
+      <LoginPage
+        theme={theme}
+        toggleTheme={toggleTheme}
+        onLoginSuccess={(u) => {
+          void handleLoginSuccess(u);
+        }}
+      />
+    );
+  }
+
+  return (
+    <AuthenticatedApp
+      theme={theme}
+      toggleTheme={toggleTheme}
+      authEnabled={authEnabled}
+      username={username}
+      appConfig={appConfig}
+      onLogout={() => {
+        void handleLogout();
+      }}
+      onUnauthorized={handleUnauthorized}
+    />
+  );
+}
+
+interface AuthenticatedAppProps {
+  theme: 'dark' | 'light';
+  toggleTheme: () => void;
+  authEnabled: boolean;
+  username: string;
+  appConfig: AppConfigResponse;
+  onLogout: () => void;
+  onUnauthorized: () => void;
+}
+
+function AuthenticatedApp({
+  theme,
+  toggleTheme,
+  authEnabled,
+  username,
+  appConfig,
+  onLogout,
+  onUnauthorized,
+}: AuthenticatedAppProps) {
   const {
     status,
+    disconnectReason,
     globalStat,
     activeTasks,
     waitingTasks,
@@ -83,7 +258,7 @@ function App() {
     acknowledgeEvent,
     deleteHistoryTask,
     clearHistoryTasks
-  } = useAria2();
+  } = useAria2({ onUnauthorized });
 
   const { showToast } = useToast();
   const { getApiUrl } = useApiUrl();
@@ -92,24 +267,19 @@ function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    return (localStorage.getItem('ariazero_theme') as 'dark' | 'light') || 'dark';
-  });
 
   const [modalInitialUris, setModalInitialUris] = useState('');
   const [modalInitialMode, setModalInitialMode] = useState<'link' | 'torrent'>('link');
 
-  const toggleTheme = () => {
-    const next = theme === 'dark' ? 'light' : 'dark';
-    setTheme(next);
-    localStorage.setItem('ariazero_theme', next);
-  };
+  const effectiveTab = !appConfig.features.search && activeTab === 'search' ? 'dashboard' : activeTab;
 
   // Refs to avoid stale closures in addUriWithCategory callback
   const activeTasksRef = useRef<Aria2Task[]>([]);
   const stoppedTasksRef = useRef<Aria2Task[]>([]);
+  const globalOptionsRef = useRef<Record<string, string>>({});
   useEffect(() => { activeTasksRef.current = [...activeTasks, ...waitingTasks]; }, [activeTasks, waitingTasks]);
   useEffect(() => { stoppedTasksRef.current = stoppedTasks; }, [stoppedTasks]);
+  useEffect(() => { globalOptionsRef.current = globalOptions; }, [globalOptions]);
 
   // Shared helper to resolve destination directory from filename (routes TV Series to TV Shows/<Show>/Season XX)
   const resolveCategoryDir = useCallback(async (filename: string, baseDir: string): Promise<string | undefined> => {
@@ -118,15 +288,11 @@ function App() {
     const category = getFileCategory(filename);
 
     if (category === 'video' || isVideoName(filename)) {
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = {};
-      if (secret) headers['Authorization'] = `Bearer ${secret}`;
       return resolveMediaDownloadDir({
         title: filename,
         category: isTvShowName(filename) ? 'tv' : 'movies',
         baseDir: cleanBaseDir,
         apiUrl: getApiUrl('resolve-media-dir'),
-        headers,
       });
     }
 
@@ -189,12 +355,7 @@ function App() {
       });
       try {
         const resolveUrl = `${getApiUrl('resolve-gdrive')}?url=${encodeURIComponent(sanitizedUri)}`;
-        const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-        const headers: Record<string, string> = {};
-        if (secret) {
-          headers['Authorization'] = `Bearer ${secret}`;
-        }
-        const res = await fetch(resolveUrl, { headers });
+        const res = await apiFetch(resolveUrl);
         if (res.ok) {
           const data = await res.json();
           if (data.alreadyCompleted) {
@@ -256,7 +417,7 @@ function App() {
     const autoCategorizeEnabled = localStorage.getItem('ariazero_auto_categorize_enabled') !== 'false';
     const baseDir = globalOptionsRef.current.dir || '/downloads';
 
-    let mergedOptions = { ...options };
+    const mergedOptions: Record<string, string> = { ...options };
     if (!mergedOptions.dir && autoCategorizeEnabled && baseDir) {
       let filename = '';
       if (sanitizedUri.startsWith('magnet:')) {
@@ -269,7 +430,7 @@ function App() {
           const cleanUri = sanitizedUri.split('?')[0].split('#')[0];
           const parts = cleanUri.split('/');
           filename = decodeURIComponent(parts[parts.length - 1] || '');
-        } catch (e) {
+        } catch {
           const parts = sanitizedUri.split('/');
           filename = decodeURIComponent(parts[parts.length - 1] || '');
         }
@@ -347,12 +508,6 @@ function App() {
     });
   }, [addTorrentWithCategory, showToast]);
 
-  // Keep a ref of globalOptions to prevent scheduler teardown/recreate loops
-  const globalOptionsRef = useRef(globalOptions);
-  useEffect(() => {
-    globalOptionsRef.current = globalOptions;
-  }, [globalOptions]);
-
   // Bandwidth Scheduler execution
   useEffect(() => {
     let config = {
@@ -383,12 +538,10 @@ function App() {
       const now = new Date();
       const current = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
       
-      let isInside = false;
-      if (config.start <= config.end) {
-        isInside = current >= config.start && current < config.end;
-      } else {
-        isInside = current >= config.start || current < config.end;
-      }
+      const isInside =
+        config.start <= config.end
+          ? current >= config.start && current < config.end
+          : current >= config.start || current < config.end;
 
       const targetDl = isInside ? config.dlLimit : config.dlNormal;
       const targetUl = isInside ? config.ulLimit : config.ulNormal;
@@ -481,7 +634,7 @@ function App() {
   return (
     <SmartDownloadProvider onLinkDetected={handleLinkDetected} onTorrentDetected={handleTorrentDetected}>
       <AppContent
-        activeTab={activeTab}
+        activeTab={effectiveTab}
         setActiveTab={setActiveTab}
         showAddModal={showAddModal}
         setShowAddModal={setShowAddModal}
@@ -494,6 +647,7 @@ function App() {
         stoppedTasks={stoppedTasks}
         allActiveAndWaiting={allActiveAndWaiting}
         status={status}
+        disconnectReason={disconnectReason}
         globalOptions={globalOptions}
         pauseTask={pauseTask}
         resumeTask={resumeTask}
@@ -524,6 +678,10 @@ function App() {
         acknowledgeEvent={acknowledgeEvent}
         deleteHistoryTask={deleteHistoryTask}
         clearHistoryTasks={clearHistoryTasks}
+        authEnabled={authEnabled}
+        username={username}
+        appConfig={appConfig}
+        onLogout={onLogout}
       />
     </SmartDownloadProvider>
   );
@@ -543,6 +701,7 @@ interface AppContentProps {
   stoppedTasks: Aria2Task[];
   allActiveAndWaiting: Aria2Task[];
   status: 'connecting' | 'connected' | 'disconnected';
+  disconnectReason: DisconnectReason;
   globalOptions: Record<string, string>;
   pauseTask: (gid: string) => void;
   resumeTask: (gid: string) => void;
@@ -550,11 +709,11 @@ interface AppContentProps {
   clearStopped: () => void;
   fetchGlobalOptions: () => void;
   updateGlobalOptions: (options: Record<string, string>) => void;
-  addUri: (uri: string, options?: Record<string, string>) => void;
-  addTorrent: (base64: string, options?: Record<string, string>, filename?: string) => Promise<any>;
+  addUri: (uri: string, options?: Record<string, string>) => Promise<unknown>;
+  addTorrent: (base64: string, options?: Record<string, string>, filename?: string) => Promise<unknown>;
   selectedGid: string | null;
-  taskPeers: any[];
-  taskServers: any[];
+  taskPeers: Aria2Peer[];
+  taskServers: Aria2ServerInfo[];
   speedHistory: { down: number[]; up: number[] };
   setSelectedGid: React.Dispatch<React.SetStateAction<string | null>>;
   theme: 'dark' | 'light';
@@ -565,20 +724,26 @@ interface AppContentProps {
   modalInitialMode: 'link' | 'torrent';
   setModalInitialUris: React.Dispatch<React.SetStateAction<string>>;
   setModalInitialMode: React.Dispatch<React.SetStateAction<'link' | 'torrent'>>;
-  
+
   connect: () => void;
   reconnectCountdown: number | null;
-  changeTaskOption: (gid: string, options: Record<string, string>) => Promise<any>;
-  getTaskOptions: (gid: string) => Promise<any>;
-  events: any[];
+  changeTaskOption: (gid: string, options: Record<string, string>) => Promise<unknown>;
+  getTaskOptions: (gid: string) => Promise<Record<string, string>>;
+  events: Aria2Event[];
   acknowledgeEvent: (id: string) => void;
-  deleteHistoryTask: (gid: string) => Promise<any>;
-  clearHistoryTasks: () => Promise<any>;
+  deleteHistoryTask: (gid: string) => Promise<void>;
+  clearHistoryTasks: () => Promise<void>;
+  authEnabled: boolean;
+  username: string;
+  appConfig: AppConfigResponse;
+  onLogout: () => void;
 }
+
+type WindowWithWebkitAudio = Window & { webkitAudioContext?: typeof AudioContext };
 
 function playNotificationBeep() {
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    const AudioContextClass = window.AudioContext || (window as WindowWithWebkitAudio).webkitAudioContext;
     if (!AudioContextClass) return;
     const ctx = new AudioContextClass();
     const osc = ctx.createOscillator();
@@ -607,7 +772,7 @@ function AppContent({
   searchQuery, setSearchQuery,
   getStatusBadge, globalStat,
   activeTasks, waitingTasks, stoppedTasks, allActiveAndWaiting,
-  status, globalOptions, pauseTask, resumeTask, removeTask, clearStopped,
+  status, disconnectReason, globalOptions, pauseTask, resumeTask, removeTask, clearStopped,
   fetchGlobalOptions, updateGlobalOptions, addUri, addTorrent,
   selectedGid, taskPeers, taskServers, speedHistory, setSelectedGid,
   theme, toggleTheme, selectedCategory, setSelectedCategory,
@@ -615,6 +780,7 @@ function AppContent({
   connect, reconnectCountdown, changeTaskOption, getTaskOptions,
   events, acknowledgeEvent,
   deleteHistoryTask, clearHistoryTasks,
+  authEnabled, username, appConfig, onLogout,
 }: AppContentProps) {
   const { isDragging } = useSmartDownload();
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
@@ -630,9 +796,10 @@ function AppContent({
   const retryTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => {
+    const timeouts = retryTimeoutsRef.current;
     return () => {
-      retryTimeoutsRef.current.forEach(clearTimeout);
-      retryTimeoutsRef.current.clear();
+      timeouts.forEach(clearTimeout);
+      timeouts.clear();
     };
   }, []);
 
@@ -654,12 +821,7 @@ function AppContent({
   const fetchDiskSpace = useCallback(async () => {
     try {
       const url = getApiUrl('disk');
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = {};
-      if (secret) {
-        headers['Authorization'] = `Bearer ${secret}`;
-      }
-      const res = await fetch(url, { headers });
+      const res = await apiFetch(url);
       if (res.ok) {
         const data = await res.json();
         setDiskSpace(data);
@@ -670,8 +832,12 @@ function AppContent({
   }, [getApiUrl]);
 
   useEffect(() => {
-    fetchDiskSpace();
-    const interval = setInterval(fetchDiskSpace, 15000);
+    void (async () => {
+      await fetchDiskSpace();
+    })();
+    const interval = setInterval(() => {
+      void fetchDiskSpace();
+    }, 15000);
     return () => clearInterval(interval);
   }, [fetchDiskSpace]);
 
@@ -726,14 +892,9 @@ function AppContent({
         
       if (paths.length > 0) {
         const url = getApiUrl('delete-files');
-        const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (secret) {
-          headers['Authorization'] = `Bearer ${secret}`;
-        }
-        const res = await fetch(url, {
+        const res = await apiFetch(url, {
           method: 'POST',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ files: paths })
         });
         
@@ -768,7 +929,7 @@ function AppContent({
       // before the backend API tries to clean up the same task
       try {
         await removeTask(taskToRemove.gid, taskToRemove.status);
-      } catch (e) {
+      } catch {
         // Ignore errors - task may already be removed
       }
       // Always delete from history regardless of status to prevent
@@ -799,14 +960,9 @@ function AppContent({
       
       if (allPaths.length > 0) {
         const url = getApiUrl('delete-files');
-        const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (secret) {
-          headers['Authorization'] = `Bearer ${secret}`;
-        }
-        const res = await fetch(url, {
+        const res = await apiFetch(url, {
           method: 'POST',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ files: allPaths })
         });
         
@@ -862,19 +1018,19 @@ function AppContent({
         const canonicalUrl = `https://drive.google.com/file/d/${gdriveId}/view`;
         try {
           await removeTask(task.gid, task.status);
-        } catch (e) {
+        } catch {
           // Ignore errors - task may already be removed
         }
         await deleteHistoryTask(task.gid);
-        addUri(canonicalUrl);
+        void addUri(canonicalUrl);
         return;
       }
 
       // Preserve .aria2 control files so Aria2 can resume downloading instead of starting from scratch
-      addUri(rawUrl);
+      void addUri(rawUrl);
       try {
         await removeTask(task.gid, task.status);
-      } catch (e) {
+      } catch {
         // Ignore errors - task may already be removed
       }
       await deleteHistoryTask(task.gid);
@@ -891,7 +1047,7 @@ function AppContent({
         message: 'Could not retrieve original download link for this task.'
       });
     }
-  }, [addUri, removeTask, deleteHistoryTask, showToast, getPathsToDelete, fetchDiskSpace, getApiUrl]);
+  }, [addUri, removeTask, deleteHistoryTask, showToast, fetchDiskSpace]);
 
   // Process aria2 events inside AppContent to access retryTask and play notification sound
   useEffect(() => {
@@ -1081,9 +1237,9 @@ function AppContent({
               message: 'Task added to queue successfully.'
             });
           }
-        } catch (err: any) {
+        } catch (err: unknown) {
           console.error('Failed to add URI:', err);
-          const errMsg = err?.message || err || 'Failed to add task to Aria2.';
+          const errMsg = err instanceof Error ? err.message : String(err || 'Failed to add task to Aria2.');
           showToast({
             type: 'error',
             title: 'Failed to Add Task',
@@ -1100,9 +1256,9 @@ function AppContent({
           title: 'Torrent Started',
           message: 'Torrent task added to queue successfully.'
         });
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error('Failed to add torrent:', err);
-        const errMsg = err?.message || err || 'Failed to add torrent to Aria2.';
+        const errMsg = err instanceof Error ? err.message : String(err || 'Failed to add torrent to Aria2.');
         showToast({
           type: 'error',
           title: 'Failed to Add Torrent',
@@ -1171,20 +1327,22 @@ function AppContent({
             )}
           </button>
           
-          <button 
-            onClick={() => {
-              setActiveTab('search');
-              if (isMobile) setShowMobileSidebar(false);
-            }}
-            className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
-              activeTab === 'search' 
-                ? 'bg-cyan-500/8 text-cyan-400 border-l-2 border-cyan-400' 
-                : 'text-text-dim hover:bg-page-bg/40 hover:text-text-main border-l-2 border-transparent'
-            }`}
-          >
-            <Search className="w-4 h-4" />
-            Search Torrents
-          </button>
+          {appConfig.features.search && (
+            <button
+              onClick={() => {
+                setActiveTab('search');
+                if (isMobile) setShowMobileSidebar(false);
+              }}
+              className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                activeTab === 'search'
+                  ? 'bg-cyan-500/8 text-cyan-400 border-l-2 border-cyan-400'
+                  : 'text-text-dim hover:bg-page-bg/40 hover:text-text-main border-l-2 border-transparent'
+              }`}
+            >
+              <Search className="w-4 h-4" />
+              Search Torrents
+            </button>
+          )}
           
           <button 
             onClick={() => {
@@ -1272,11 +1430,23 @@ function AppContent({
       <main className="flex-1 flex flex-col overflow-hidden relative bg-page-bg">
         
         {status === 'disconnected' && (
-          <div className="bg-gradient-to-r from-red-500/20 to-orange-500/20 border-b border-red-500/30 px-4 py-2.5 flex items-center justify-between text-xs text-red-200 shrink-0">
+          <div
+            className={`border-b px-4 py-2.5 flex items-center justify-between text-xs shrink-0 ${
+              disconnectReason === 'aria2_restarting'
+                ? 'bg-gradient-to-r from-amber-500/20 to-orange-500/20 border-amber-500/30 text-amber-200'
+                : 'bg-gradient-to-r from-red-500/20 to-orange-500/20 border-red-500/30 text-red-200'
+            }`}
+          >
             <div className="flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-red-400 animate-pulse" />
+              {disconnectReason === 'aria2_restarting' ? (
+                <RefreshCw className="w-4 h-4 text-amber-400 animate-spin" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-red-400 animate-pulse" />
+              )}
               <span>
-                Mất kết nối với server. Tự động kết nối lại sau {reconnectCountdown !== null ? reconnectCountdown : '...'} giây...
+                {disconnectReason === 'aria2_restarting'
+                  ? `aria2 đang khởi động lại. Tự động kết nối lại sau ${reconnectCountdown !== null ? reconnectCountdown : '...'} giây...`
+                  : `Mất kết nối với server. Tự động kết nối lại sau ${reconnectCountdown !== null ? reconnectCountdown : '...'} giây...`}
               </span>
             </div>
             <button
@@ -1338,6 +1508,17 @@ function AppContent({
             >
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-400 animate-pulse" /> : <Moon className="w-3.5 h-3.5 text-indigo-500" />}
             </button>
+
+            {authEnabled && (
+              <button
+                onClick={onLogout}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-input-bg border border-border-main text-text-dim hover:text-rose-400 hover:border-rose-500/40 transition-colors text-xs font-medium cursor-pointer"
+                title={`Đăng xuất (${username || 'admin'})`}
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Đăng xuất</span>
+              </button>
+            )}
             
             <button 
               onClick={() => {
@@ -1394,11 +1575,12 @@ function AppContent({
             />
           )}
 
-          {activeTab === 'search' && (
+          {activeTab === 'search' && appConfig.features.search && (
             <SearchTorrentsPage
               addUri={addUri}
               addTorrent={addTorrent}
               showToast={showToast}
+              jackettPublicUrl={appConfig.jackettPublicUrl}
             />
           )}
 
@@ -1410,7 +1592,7 @@ function AppContent({
             <span className="flex items-center gap-1.5 font-semibold text-text-main">
               AriaZero
               <span className="text-[10px] bg-cyan-500/10 text-cyan-400 border border-cyan-500/20 px-1.5 py-0.5 rounded font-mono font-bold">
-                v1.3.0
+                {appConfig.version || 'v1.0.0'}
               </span>
             </span>
             <span className="hidden lg:inline text-[10px] text-text-dim/60 font-mono">Real-time Graphs • Task details drawer • Bandwidth scheduler</span>

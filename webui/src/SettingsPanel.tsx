@@ -13,8 +13,9 @@ import {
   Link,
   HelpCircle,
 } from 'lucide-react';
-import { useToast } from './Toast';
+import { useToast } from './toastContext';
 import { useApiUrl } from './hooks/useApiUrl';
+import { apiFetch } from './utils/api';
 
 
 // ---------------------------------------------------------------------------
@@ -117,18 +118,21 @@ const SECTIONS: SectionDef[] = [
 // Debounce hook
 // ---------------------------------------------------------------------------
 
-function useDebouncedCallback<T extends (...args: any[]) => void>(fn: T, delay: number): T {
+function useDebouncedCallback<T extends (...args: never[]) => void>(fn: T, delay: number) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fnRef = useRef(fn);
-  fnRef.current = fn;
+
+  useEffect(() => {
+    fnRef.current = fn;
+  }, [fn]);
 
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
 
   return useCallback(
-    ((...args: any[]) => {
+    (...args: Parameters<T>) => {
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => fnRef.current(...args), delay);
-    }) as T,
+    },
     [delay],
   );
 }
@@ -177,20 +181,19 @@ function TextControl({
   placeholder?: string;
   onCommit: (v: string) => void;
 }) {
-  const [local, setLocal] = useState(value);
+  const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
+  const local = draft && draft.base === value ? draft.value : value;
   const debouncedCommit = useDebouncedCallback((v: string) => onCommit(v), 500);
-
-  // Sync upstream → local when globalOptions refresh
-  useEffect(() => setLocal(value), [value]);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = e.target.value;
-    setLocal(v);
+    setDraft({ base: value, value: v });
     debouncedCommit(v);
   };
 
   const handleBlur = () => {
     if (local !== value) onCommit(local);
+    setDraft(null);
   };
 
   return (
@@ -219,19 +222,19 @@ function NumberControl({
   step?: number;
   onCommit: (v: string) => void;
 }) {
-  const [local, setLocal] = useState(value);
+  const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
+  const local = draft && draft.base === value ? draft.value : value;
   const debouncedCommit = useDebouncedCallback((v: string) => onCommit(v), 500);
-
-  useEffect(() => setLocal(value), [value]);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = e.target.value;
-    setLocal(v);
+    setDraft({ base: value, value: v });
     debouncedCommit(v);
   };
 
   const handleBlur = () => {
     if (local !== value) onCommit(local);
+    setDraft(null);
   };
 
   return (
@@ -257,19 +260,19 @@ function TextareaControl({
   placeholder?: string;
   onCommit: (v: string) => void;
 }) {
-  const [local, setLocal] = useState(value);
+  const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
+  const local = draft && draft.base === value ? draft.value : value;
   const debouncedCommit = useDebouncedCallback((v: string) => onCommit(v), 500);
-
-  useEffect(() => setLocal(value), [value]);
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const v = e.target.value;
-    setLocal(v);
+    setDraft({ base: value, value: v });
     debouncedCommit(v);
   };
 
   const handleBlur = () => {
     if (local !== value) onCommit(local);
+    setDraft(null);
   };
 
   return (
@@ -1123,13 +1126,8 @@ function IntegrationsSection() {
 
   // Load from backend
   useEffect(() => {
-    const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-    const headers: Record<string, string> = {};
-    if (secret) {
-      headers['Authorization'] = `Bearer ${secret}`;
-    }
-    fetch(`${getApiUrl('settings')}`, { headers })
-      .then(res => res.json())
+    apiFetch(`${getApiUrl('settings')}`)
+      .then(res => (res.ok ? res.json() : null))
       .then(data => {
         if (data && typeof data === 'object') {
           if (data.jellyfin_url) setJellyfinUrl(data.jellyfin_url);
@@ -1144,14 +1142,9 @@ function IntegrationsSection() {
   const handleSave = async () => {
     setSaving(true);
     try {
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (secret) {
-        headers['Authorization'] = `Bearer ${secret}`;
-      }
-      const resp = await fetch(`${getApiUrl('settings')}`, {
+      const resp = await apiFetch(`${getApiUrl('settings')}`, {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           jellyfin_url: jellyfinUrl,
           jellyfin_api_key: jellyfinApiKey,
@@ -1164,8 +1157,9 @@ function IntegrationsSection() {
       } else {
         throw new Error("Server returned " + resp.status);
       }
-    } catch (e: any) {
-      showToast({ title: 'Error', message: e.message || 'Failed to save', type: 'error' });
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Failed to save';
+      showToast({ title: 'Error', message: msg, type: 'error' });
     } finally {
       setSaving(false);
     }

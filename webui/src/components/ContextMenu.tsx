@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Play, Pause, Trash2, Copy, Info } from 'lucide-react';
 import type { Aria2Task } from '../useAria2';
+import type { ToastMessage } from '../toastContext';
 import { getTaskName, isTorrent } from '../utils/taskUtils';
 
 interface ContextMenuProps {
@@ -12,7 +13,7 @@ interface ContextMenuProps {
   onResume: (gid: string) => void;
   onRemove: (task: Aria2Task) => void;
   onSelect: (gid: string) => void;
-  showToast: (toast: any) => void;
+  showToast: (toast: Omit<ToastMessage, 'id'>) => void;
 }
 
 export default function ContextMenu({
@@ -49,12 +50,9 @@ export default function ContextMenu({
   const isActive = task.status === 'active';
 
   const handleCopyLink = () => {
-    let linkToCopy = '';
-    if (isTorrent(task)) {
-      linkToCopy = task.bittorrent?.infoHash ? `magnet:?xt=urn:btih:${task.bittorrent.infoHash}` : '';
-    } else {
-      linkToCopy = task.files?.[0]?.uris?.[0]?.uri || '';
-    }
+    const linkToCopy = isTorrent(task)
+      ? (task.bittorrent?.infoHash ? `magnet:?xt=urn:btih:${task.bittorrent.infoHash}` : '')
+      : (task.files?.[0]?.uris?.[0]?.uri || '');
 
     if (linkToCopy) {
       navigator.clipboard.writeText(linkToCopy);

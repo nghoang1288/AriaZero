@@ -1,4 +1,5 @@
 import type { Aria2Task } from '../useAria2';
+import { apiFetch } from './api';
 
 export function getTaskName(task: Aria2Task): string {
   if (task.bittorrent?.info?.name) {
@@ -68,7 +69,7 @@ export const isMetadataTask = (task: Aria2Task) => {
   const hasBt = !!task.bittorrent && Object.keys(task.bittorrent).length > 0;
   return name.includes('[metadata]') || 
          name.includes('metadata') ||
-         (task as any).followedBy !== undefined ||
+         task.followedBy !== undefined ||
          (hasBt && !task.bittorrent?.info);
 };
 
@@ -140,8 +141,8 @@ export function sanitizeMagnetLink(uri: string): string {
   
   // Fix Vietnamese diacritic typos in common tracker domains (e.g. 'ỏg' -> 'org')
   // Collapse any leading dots or hyphens (like '.-ỏg', '-ỏg', '.ỏg') into '.org' / '.de'
-  clean = clean.replace(/[\.\-]+ỏg/gi, '.org');
-  clean = clean.replace(/[\.\-]+đ/gi, '.de');
+  clean = clean.replace(/[.-]+ỏg/gi, '.org');
+  clean = clean.replace(/[.-]+đ/gi, '.de');
   clean = clean.replace(/lecherspẩdise/gi, 'leechersparadise');
   
   // Strip trailing junk characters (like trailing =, -, + from copy-paste)
@@ -167,7 +168,7 @@ export function extractGdriveId(url: string): string | null {
 
 export function parseDownloadUrls(input: string): string[] {
   if (!input) return [];
-  const URL_REGEX = /(https?:\/\/[^\s"'<>\(\)]+|ftp:\/\/[^\s"'<>\(\)]+|magnet:\?[^\s"'<>\(\)]+)/gi;
+  const URL_REGEX = /(https?:\/\/[^\s"'<>()]+|ftp:\/\/[^\s"'<>()]+|magnet:\?[^\s"'<>()]+)/gi;
   const matches = input.match(URL_REGEX);
   if (matches && matches.length > 0) {
     const cleaned = matches.map(u => u.replace(/[,\s;]+$/, '').trim()).filter(Boolean);
@@ -178,8 +179,8 @@ export function parseDownloadUrls(input: string): string[] {
   ));
 }
 
-const TV_EPISODE_RE = /(?:^|[\s._\-\[\(])(?:s(\d{1,2})\.?e(\d{1,3})|(\d{1,2})x(\d{2}))(?:[\s._\-\]\[]|$)/i;
-const TV_SEASON_RE = /(?:^|[\s._\-\[\(])(?:season[\s._-]*(\d{1,2})|s(\d{1,2})(?=[\s._-]*(?:1080p|720p|2160p|4k|uhd|web|hdtv|bluray|bdrip|x264|x265|hevc|complete|pack|multi|$))|complete[\s._-]+series)(?:[\s._\-\]\[]|$)/i;
+const TV_EPISODE_RE = /(?:^|[\s._\-[(])(?:s(\d{1,2})\.?e(\d{1,3})|(\d{1,2})x(\d{2}))(?:[\s._\-\][]|$)/i;
+const TV_SEASON_RE = /(?:^|[\s._\-[(])(?:season[\s._-]*(\d{1,2})|s(\d{1,2})(?=[\s._-]*(?:1080p|720p|2160p|4k|uhd|web|hdtv|bluray|bdrip|x264|x265|hevc|complete|pack|multi|$))|complete[\s._-]+series)(?:[\s._\-\][]|$)/i;
 
 export function isTvShowName(filename: string): boolean {
   if (!filename) return false;
@@ -204,14 +205,14 @@ export function getFallbackTvShowDir(title: string, baseDir = '/downloads'): str
     seasonNum = sVal ? parseInt(sVal, 10) : null;
     prefix = raw.slice(0, seasonMatch.index);
   } else {
-    const codecMatch = prefix.match(/[\s._\-\[\(](?:1080p|720p|2160p|4k|uhd|web-?dl|webrip|bluray|bdrip|hdrip|hdtv|x264|x265|hevc)/i);
+    const codecMatch = prefix.match(/[\s._\-[(](?:1080p|720p|2160p|4k|uhd|web-?dl|webrip|bluray|bdrip|hdrip|hdtv|x264|x265|hevc)/i);
     if (codecMatch && codecMatch.index !== undefined) {
       prefix = prefix.slice(0, codecMatch.index);
     }
   }
 
   let year: string | null = null;
-  const yearMatch = prefix.match(/[\s._\-\(\[]((?:19|20)\d{2})[\s._\-\)\]]*$/);
+  const yearMatch = prefix.match(/[\s._\-([]((?:19|20)\d{2})[\s._\-)\]]*$/);
   if (yearMatch && yearMatch.index !== undefined) {
     year = yearMatch[1];
     prefix = prefix.slice(0, yearMatch.index);
@@ -220,7 +221,10 @@ export function getFallbackTvShowDir(title: string, baseDir = '/downloads'): str
   let showName = prefix
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(/[._]+/g, ' ')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .split('')
+    .map((ch) => (ch.charCodeAt(0) < 32 ? ' ' : ch))
+    .join('')
+    .replace(/[<>:"/\\|?*]/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[\s.\-_]+|[\s.\-_]+$/g, '');
 
@@ -257,7 +261,7 @@ export async function resolveMediaDownloadDir(params: {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2500);
     const url = `${apiUrl}?title=${encodeURIComponent(title)}&category=${encodeURIComponent(category)}&base_dir=${encodeURIComponent(cleanBase)}`;
-    const res = await fetch(url, { headers, signal: controller.signal });
+    const res = await apiFetch(url, { headers, signal: controller.signal });
     clearTimeout(timer);
     if (res.ok) {
       const data = await res.json();

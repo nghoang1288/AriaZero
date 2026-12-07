@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect, useCallback, memo } from 'react';
+import React, { useMemo, useState, useEffect, useCallback, memo } from 'react';
 import { ArrowUp, Pause, Play, Trash2, AlertCircle, Check, Clock, RefreshCw, HardDrive } from 'lucide-react';
 import { formatBytes, formatSpeed } from '../useAria2';
 import type { Aria2Task } from '../useAria2';
@@ -11,8 +11,9 @@ import {
 } from '../utils/taskUtils';
 import TaskCard from './TaskCard';
 import ContextMenu from './ContextMenu';
-import { useToast } from '../Toast';
+import { useToast } from '../toastContext';
 import { useApiUrl } from '../hooks/useApiUrl';
+import { apiFetch } from '../utils/api';
 
 interface DownloadsPageProps {
   activeTasks: Aria2Task[];
@@ -21,7 +22,7 @@ interface DownloadsPageProps {
   searchQuery: string;
   selectedCategory: string;
   setSelectedCategory: (category: string) => void;
-  categories: { id: string; label: string; icon: any; count: number }[];
+  categories: { id: string; label: string; icon: React.ComponentType<{ className?: string }>; count: number }[];
   pauseTask: (gid: string) => void;
   resumeTask: (gid: string) => void;
   handleInitiateRemove: (task: Aria2Task) => void;
@@ -67,14 +68,11 @@ export default function DownloadsPage({
 
   const fetchGDriveQueue = useCallback(async () => {
     try {
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = {};
-      if (secret) headers['Authorization'] = `Bearer ${secret}`;
-      const res = await fetch(getApiUrl('gdrive-queue'), { headers });
+      const res = await apiFetch(getApiUrl('gdrive-queue'));
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
-          setGdriveQueue(data);
+          setGdriveQueue(data as GDriveQueueItem[]);
         }
       }
     } catch {
@@ -83,28 +81,29 @@ export default function DownloadsPage({
   }, [getApiUrl]);
 
   useEffect(() => {
-    fetchGDriveQueue();
-    const timer = setInterval(fetchGDriveQueue, 10000);
+    void (async () => {
+      await fetchGDriveQueue();
+    })();
+    const timer = setInterval(() => {
+      void fetchGDriveQueue();
+    }, 10000);
     return () => clearInterval(timer);
   }, [fetchGDriveQueue]);
 
   const handleRetryQueueItem = async (id: number) => {
     try {
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (secret) headers['Authorization'] = `Bearer ${secret}`;
-      const res = await fetch(getApiUrl('gdrive-queue/retry'), {
+      const res = await apiFetch(getApiUrl('gdrive-queue/retry'), {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
       });
       const data = await res.json();
       if (data.downloadStarted) {
         showToast({ type: 'success', title: 'Thành công', message: 'Google đã mở Quota! File đã bắt đầu được tải về.' });
-        fetchGDriveQueue();
+        void fetchGDriveQueue();
       } else {
         showToast({ type: 'info', title: 'Thông báo', message: data.error || 'Google vẫn đang khóa Quota 24h đối với file này. Hệ thống sẽ tiếp tục thử lại tự động.' });
-        fetchGDriveQueue();
+        void fetchGDriveQueue();
       }
     } catch {
       showToast({ type: 'error', title: 'Lỗi', message: 'Không thể kết nối máy chủ' });
@@ -113,16 +112,13 @@ export default function DownloadsPage({
 
   const handleDeleteQueueItem = async (id: number) => {
     try {
-      const secret = window.AriaZeroServerConfig?.rpcSecret || '';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (secret) headers['Authorization'] = `Bearer ${secret}`;
-      await fetch(getApiUrl('gdrive-queue/delete'), {
+      await apiFetch(getApiUrl('gdrive-queue/delete'), {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
       });
       showToast({ type: 'info', title: 'Đã xóa', message: 'Đã hủy theo dõi file khỏi hàng chờ.' });
-      fetchGDriveQueue();
+      void fetchGDriveQueue();
     } catch {
       showToast({ type: 'error', title: 'Lỗi', message: 'Không thể xóa' });
     }
