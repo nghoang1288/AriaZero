@@ -103,14 +103,14 @@ func TestEnsureAria2FilesPreservesExistingConfig(t *testing.T) {
 		t.Fatalf("expected aria2.session to exist: %v", err)
 	}
 
-	// Verify docker/aria2.conf.default stays identical to embedded copy
+	// Verify docker/aria2.conf.default stays identical to embedded copy when full repo is mounted
 	repoDefaultPath := filepath.Join("..", "..", "..", "docker", "aria2.conf.default")
-	repoDefault, err := os.ReadFile(repoDefaultPath)
-	if err != nil {
+	if repoDefault, err := os.ReadFile(repoDefaultPath); err == nil {
+		if !bytes.Equal(bytes.ReplaceAll(repoDefault, []byte("\r\n"), []byte("\n")), bytes.ReplaceAll(defaultAria2Conf, []byte("\r\n"), []byte("\n"))) {
+			t.Fatalf("docker/aria2.conf.default differs from server/internal/aria2/aria2.conf.default")
+		}
+	} else if !os.IsNotExist(err) {
 		t.Fatalf("read docker/aria2.conf.default: %v", err)
-	}
-	if !bytes.Equal(bytes.ReplaceAll(repoDefault, []byte("\r\n"), []byte("\n")), bytes.ReplaceAll(defaultAria2Conf, []byte("\r\n"), []byte("\n"))) {
-		t.Fatalf("docker/aria2.conf.default differs from server/internal/aria2/aria2.conf.default")
 	}
 
 	custom := []byte("max-concurrent-downloads=2\n")

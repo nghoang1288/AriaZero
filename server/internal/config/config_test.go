@@ -64,10 +64,10 @@ func TestLoadExposeRequiresSecret(t *testing.T) {
 
 func TestDeprecatedEnvMappingAndWarnings(t *testing.T) {
 	cfg, err := LoadFrom(mapLookup(map[string]string{
-		"BASIC_AUTH_USER":     "legacyuser",
-		"BASIC_AUTH_PASSWORD": "legacypassword",
-		"SMB_USER":            "smbuser",
-		"SMB_PASSWORD":        "smbpass",
+		"BASIC_AUTH_USER":        "legacyuser",
+		"BASIC_AUTH_PASSWORD":    "legacypassword",
+		"SMB_USER":               "smbuser",
+		"SMB_PASSWORD":           "smbpass",
 		"ARIAZERO_AUTH_DISABLED": "true",
 	}))
 	if err != nil {

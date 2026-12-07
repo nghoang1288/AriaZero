@@ -17,22 +17,22 @@ var optionParamIndex = map[string]int{
 }
 
 var blockedOptionKeys = map[string]struct{}{
-	"log":             {},
-	"save-session":    {},
-	"save-cookies":    {},
-	"load-cookies":    {},
-	"server-stat-of":  {},
-	"server-stat-if":  {},
-	"input-file":      {},
-	"conf-path":       {},
-	"dht-file-path":   {},
-	"dht-file-path6":  {},
-	"netrc-path":      {},
-	"ca-certificate":  {},
-	"certificate":     {},
-	"private-key":     {},
-	"daemon":          {},
-	"enable-rpc":      {},
+	"log":            {},
+	"save-session":   {},
+	"save-cookies":   {},
+	"load-cookies":   {},
+	"server-stat-of": {},
+	"server-stat-if": {},
+	"input-file":     {},
+	"conf-path":      {},
+	"dht-file-path":  {},
+	"dht-file-path6": {},
+	"netrc-path":     {},
+	"ca-certificate": {},
+	"certificate":    {},
+	"private-key":    {},
+	"daemon":         {},
+	"enable-rpc":     {},
 }
 
 // RPCError represents a JSON-RPC 2.0 error object.

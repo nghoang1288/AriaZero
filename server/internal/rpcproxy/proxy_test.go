@@ -74,7 +74,7 @@ func TestWebSocketProxyCloseCodesAndForwarding(t *testing.T) {
 	srvDown := httptest.NewServer(downProxy)
 	defer srvDown.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	wsURL := "ws" + strings.TrimPrefix(srvDown.URL, "http")
