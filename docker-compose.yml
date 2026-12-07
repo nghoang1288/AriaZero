@@ -1,0 +1,37 @@
+services:
+  ariazero:
+    image: illusion1208/ariazero:1
+    ports:
+      - "16980:8080"
+      - "6881:6881"
+      - "6881:6881/udp"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=022
+      - TZ=Asia/Ho_Chi_Minh
+      # - ARIAZERO_USERNAME=admin
+      # - ARIAZERO_PASSWORD=change-me
+      # - JACKETT_URL=http://jackett:9117
+      # - JACKETT_API_KEY=
+      # - JACKETT_PUBLIC_URL=http://localhost:9117
+      # - OMDB_API_KEY=
+    volumes:
+      - ./config:/config
+      - /path/to/downloads:/downloads
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    profiles: ["search"]
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Ho_Chi_Minh
+    volumes:
+      - ./jackett:/config
+    # Remember to set an admin password in the Jackett WebUI after starting it.
+    ports:
+      - "9117:9117"
+    restart: unless-stopped

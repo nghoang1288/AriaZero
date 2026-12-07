@@ -1,13 +1,37 @@
-# Stage 1: Build the React Frontend WebUI
-FROM node:20-slim AS webui-builder
-WORKDIR /webui
-COPY webui/package*.json ./
-RUN npm install
+ARG BUILDPLATFORM=linux/amd64
+
+# Stage 1: Build the React + TypeScript WebUI
+FROM --platform=$BUILDPLATFORM node:lts-alpine AS webui
+WORKDIR /src/webui
+COPY webui/package.json webui/package-lock.json ./
+RUN npm ci
 COPY webui/ ./
 RUN npm run build
 
-# Stage 2: Download the matching architecture of aria2-zero
-FROM debian:trixie-slim AS aria2-builder
+# Stage 2: Build the static Go ariazero-server binary with embedded WebUI
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS server
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=dev
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download
+COPY server/ ./
+RUN rm -rf ./internal/web/dist && mkdir -p ./internal/web/dist
+COPY --from=webui /src/webui/dist ./internal/web/dist
+RUN TARGETOS="${TARGETOS:-linux}" && \
+    TARGETARCH="${TARGETARCH:-amd64}" && \
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+    -o /out/ariazero-server ./cmd/ariazero-server
+
+# Stage 3: Download and verify pinned aria2-zero binary for TARGETARCH
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS aria2-builder
+ARG TARGETARCH=amd64
+ARG ARIA2_ZERO_AMD64_VERSION=v2026.06.10-release.1
+ARG ARIA2_ZERO_AMD64_SHA256=5f5e5a6c37f62f756f7064f281a93c62728556eb88705da27d3c340ee23877b4
+ARG ARIA2_ZERO_ARM64_VERSION=v2025.04.06-release.1
+ARG ARIA2_ZERO_ARM64_SHA256=a1839a678ceced073deaef8ced518cc671be4d073f29c014e768f0a8ab71aad1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
@@ -15,79 +39,57 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 
-ARG TARGETARCH
+RUN set -eu; \
+    ARCH="${TARGETARCH:-amd64}"; \
+    mkdir -p /tmp/aria2; \
+    case "$ARCH" in \
+        amd64|x86_64) \
+            URL="https://github.com/zeromake/aria2-zero/releases/download/${ARIA2_ZERO_AMD64_VERSION}/aria2-linux-x86_64.zip"; \
+            EXPECTED_SHA256="${ARIA2_ZERO_AMD64_SHA256}"; \
+            ;; \
+        arm64|aarch64) \
+            URL="https://github.com/zeromake/aria2-zero/releases/download/${ARIA2_ZERO_ARM64_VERSION}/aria2-linux-arm64-v8a.zip"; \
+            EXPECTED_SHA256="${ARIA2_ZERO_ARM64_SHA256}"; \
+            ;; \
+        *) \
+            echo "Unsupported architecture: $ARCH" >&2; exit 1; \
+            ;; \
+    esac; \
+    curl -fsSL -o /tmp/aria2.zip "$URL"; \
+    echo "${EXPECTED_SHA256}  /tmp/aria2.zip" | sha256sum -c -; \
+    unzip -q /tmp/aria2.zip -d /tmp/aria2; \
+    chmod +x /tmp/aria2/bin/aria2c
 
-RUN mkdir -p /tmp/aria2 && \
-    if [ "$TARGETARCH" = "amd64" ] || [ "$TARGETARCH" = "x86_64" ] || [ -z "$TARGETARCH" ]; then \
-        curl -L -o /tmp/aria2.zip https://github.com/zeromake/aria2-zero/releases/download/v2026.06.10-release.1/aria2-linux-x86_64.zip; \
-    elif [ "$TARGETARCH" = "arm64" ] || [ "$TARGETARCH" = "aarch64" ]; then \
-        curl -L -o /tmp/aria2.zip https://github.com/zeromake/aria2-zero/releases/download/v2025.04.06-release.1/aria2-linux-arm64-v8a.zip; \
-    else \
-        echo "Unsupported architecture: $TARGETARCH"; exit 1; \
-    fi && \
-    unzip /tmp/aria2.zip -d /tmp/aria2
-
-# Stage 3: Download Jackett
-FROM debian:trixie-slim AS jackett-builder
+# Stage 4: Final Debian trixie-slim runtime image
+FROM debian:trixie-slim AS final
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
     ca-certificates \
-    tar \
+    tzdata \
+    tini \
+    gosu \
+    python3 \
+    libexpat1 \
+    zlib1g \
+    libsqlite3-0 \
+    libstdc++6 \
+    libgcc-s1 \
     && rm -rf /var/lib/apt/lists/*
 
-ARG TARGETARCH
-
-RUN mkdir -p /opt/jackett && \
-    if [ "$TARGETARCH" = "amd64" ] || [ "$TARGETARCH" = "x86_64" ] || [ -z "$TARGETARCH" ]; then \
-        JACKETT_ARCH="AMDx64"; \
-    elif [ "$TARGETARCH" = "arm64" ] || [ "$TARGETARCH" = "aarch64" ]; then \
-        JACKETT_ARCH="ARM64"; \
-    else \
-        echo "Unsupported architecture: $TARGETARCH"; exit 1; \
-    fi && \
-    curl -L -o /tmp/jackett.tar.gz "https://github.com/Jackett/Jackett/releases/latest/download/Jackett.Binaries.Linux${JACKETT_ARCH}.tar.gz" && \
-    tar -xzf /tmp/jackett.tar.gz -C /opt/jackett --strip-components=1 && \
-    rm /tmp/jackett.tar.gz
-
-# Stage 4: Runtime container
-FROM debian:trixie-slim
-
-# Install runtime dependencies: nginx, supervisor, etc.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    nginx-light \
-    supervisor \
-    ca-certificates \
-    procps \
-    python3-minimal \
-    libicu76 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy aria2c binary from builder stage
 COPY --from=aria2-builder /tmp/aria2/bin/aria2c /usr/local/bin/aria2c
-RUN chmod +x /usr/local/bin/aria2c
-
-# Copy Jackett from builder stage
-COPY --from=jackett-builder /opt/jackett /opt/jackett
-
-# Remove default nginx pages and copy the compiled AriaZero React frontend
-RUN rm -rf /var/www/html/*
-COPY --from=webui-builder /webui/dist/ /var/www/html/
-
-# Copy configurations
-COPY nginx.conf /etc/nginx/sites-available/default
-COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+COPY --from=server /out/ariazero-server /usr/local/bin/ariazero-server
 COPY disk_space_api.py /usr/local/bin/disk_space_api.py
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/disk_space_api.py
+COPY docker/entrypoint.sh /entrypoint.sh
 
-# Expose ports:
-# 80: AriaZero WebUI (Nginx)
-# 6800: Aria2 RPC (Direct access if needed)
-# 6881: BitTorrent peer port (TCP/UDP)
-EXPOSE 80 6800 6881 6881/udp
+RUN sed -i 's/\r$//' /entrypoint.sh && \
+    chmod +x /usr/local/bin/aria2c /usr/local/bin/ariazero-server /usr/local/bin/disk_space_api.py /entrypoint.sh
 
-# Volumes for config and downloads
+EXPOSE 8080 6881 6881/udp
 VOLUME ["/config", "/downloads"]
+STOPSIGNAL SIGTERM
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+    CMD ["/usr/local/bin/ariazero-server", "healthcheck"]
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
+CMD ["/usr/local/bin/ariazero-server", "serve"]
