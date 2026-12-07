@@ -1,6 +1,6 @@
 # AriaZero v1.0 — Kế hoạch triển khai
 
-> Đã áp dụng Bổ sung #1 (bổ sung này ghi đè mọi mục mâu thuẫn trong bản kế hoạch gốc phía trên).
+> Đã áp dụng Bổ sung #1 và Bổ sung #2 (môi trường dev/test trên sv222 thay cho mục I của Bổ sung #1).
 > Tài liệu cho agent triển khai. Lưu file này vào repo tại `docs/PLAN-v1.md`.
 > Đọc hết trước khi làm. Làm tuần tự từng Phase; hết mỗi Phase thì dừng lại cho chủ repo review.
 
@@ -631,5 +631,138 @@ Quy tắc áp dụng cho mỗi nhóm:
 
 ## I. Môi trường dev
 
-- Cần Go ≥1.24 trước khi bắt đầu Phase 2.
-- Docker trên máy Windows là không bắt buộc. Build image và chạy `smoke_test.sh` trên CI (`ubuntu-latest`); có Docker Desktop + WSL2 thì chạy local được.
+- Đã được thay thế bởi **Bổ sung #2: môi trường dev/test trên sv222** bên dưới.
+
+---
+
+# PLAN-v1 — Bổ sung #2: môi trường dev/test trên sv222
+
+> Bổ sung này thay cho mục I của Bổ sung #1.
+> sv222 (`ssh sv222`, 192.168.50.222) đang chạy **AriaZero v0.x thật (production)**. Mục 3 là quy tắc cứng, không có ngoại lệ.
+
+## 1. Tổng quan
+- Mọi việc dưới đây đều chạy trên sv222 qua `ssh sv222`: build Docker, `go test`, lint, build WebUI, smoke test, instance để chủ repo review.
+- Máy Windows chỉ dùng để sửa code, chạy git và ssh. Không cần Go hay Docker trên Windows.
+- GitHub Actions vẫn giữ như Phase 5, dùng cho build multi-arch và release.
+
+## 2. Quy trình
+
+### 2.1 Bước 0 (làm một lần, ghi kết quả vào `docs/CURRENT_STATE.md` §10)
+- Chạy `uname -m`, `docker version`, `docker compose version`, `id`, `df -h`.
+- Chạy `docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'` để biết tên container production và các port đang bị chiếm.
+- Với container AriaZero production: chỉ ghi lại image, đường dẫn mount trên host, các port binding, và **tên** các biến env. **Không ghi giá trị env**, vì trong đó có secret.
+- Nếu có container Jellyfin: ghi lại PUID/PGID của nó (hoặc UID/GID của file trong thư viện media). Thông tin này dùng cho mục 4.
+
+### 2.2 Đồng bộ code
+- Repo dev trên server nằm ở `~/ariazero-dev/repo`, clone từ GitHub bằng https.
+- Đồng bộ code bằng git:
+  1. Trên Windows: `git push origin <branch>`.
+  2. Sau đó chạy: `ssh sv222 "cd ~/ariazero-dev/repo && git fetch origin && git checkout -B <branch> origin/<branch>"`.
+- Không scp/rsync code lên server, không sửa code trực tiếp trên server.
+
+### 2.3 Lệnh test (chạy trong thư mục `~/ariazero-dev/repo` trên sv222)
+
+```bash
+mkdir -p ~/ariazero-dev/cache/go ~/ariazero-dev/cache/npm
+
+# Go: test + race
+docker run --rm --label ariazero.dev=true -u "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod \
+  -v ~/ariazero-dev/cache/go:/cache -v "$PWD/server":/src -w /src \
+  golang:<stable> go test -race ./...
+
+# Go lint: dùng image golangci/golangci-lint, cùng cách mount như trên
+
+# WebUI
+docker run --rm --label ariazero.dev=true -u "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e npm_config_cache=/cache -v ~/ariazero-dev/cache/npm:/cache \
+  -v "$PWD/webui":/src -w /src node:lts \
+  sh -c "npm ci && npm run lint && npm run typecheck && npm run build"
+
+# Image
+docker build --label ariazero.dev=true -t ariazero:dev-<branch-sanitized> \
+  --build-arg VERSION=dev-$(git rev-parse --short HEAD) .
+```
+
+### 2.4 Smoke test
+- `scripts/smoke_test.sh` nhận các env sau:
+  - `IMAGE`
+  - `HTTP_PORT` (mặc định 26980)
+  - `NAME_PREFIX` (mặc định `ariazero-smoke`)
+  - `WORKDIR` (mặc định `~/ariazero-dev/smoke-<timestamp>`)
+- Script tự dọn container, network và thư mục tạm của nó bằng `trap EXIT`.
+- Không publish port BT.
+- HTTP server dùng để test tải file phải chạy trong network riêng của smoke test.
+
+### 2.5 Instance review cho chủ repo
+- Compose project `ariazero-dev`. Phase 1 vẫn còn nginx nên map port `26980:80`; từ Phase 2 trở đi map `26980:8080`.
+- Dữ liệu nằm ở `~/ariazero-dev/data/{config,downloads}`. Không publish port BT.
+- Mật khẩu đăng nhập và secret để trong `~/ariazero-dev/.env` (chmod 600, không commit).
+- Xong mỗi Phase thì redeploy instance này và báo chủ repo mở `http://192.168.50.222:26980`.
+
+### 2.6 Test migration (làm ở Phase 3 và trước khi release)
+
+**Chuẩn bị:**
+- Copy (chỉ đọc từ production, không ghi gì vào đó) sang `~/ariazero-dev/prod-copy/config` các file: `aria2.conf`, `aria2.session`, `ariazero_history.db*` (gồm cả `-wal`/`-shm` nếu có), và thư mục `jackett/`.
+- Mở bản copy DB và chạy `PRAGMA integrity_check`. Nếu không ra `ok` thì copy lại.
+
+**Chạy:**
+- Chạy image dev với các điều kiện:
+  - config là bản copy ở trên;
+  - `/downloads` là thư mục downloads production mount **`:ro`**;
+  - container nằm trong một network `docker network create --internal ariazero-dev-migr`, tức không có internet, nên aria2 không tải hay seed thật được.
+- Gọi API bằng một container curl trong cùng network đó.
+
+**Phải đạt:**
+- `/api/health` trả up.
+- Đăng nhập được.
+- `/api/history` trả số bản ghi bằng với DB copy (sai khác do logic dọn dẹp của Python thì ghi rõ lý do).
+- `tellWaiting` / `tellActive` liệt kê được các task có trong session.
+- Các option tùy chỉnh trong `aria2.conf` vẫn còn khi kiểm tra bằng `getGlobalOption`.
+
+## 3. Quy tắc cứng để bảo vệ production
+1. **Không** stop, restart, rm, exec, update hay recreate container production, và không đụng image của nó. Tên container lấy từ Bước 0.
+2. **Không** ghi vào các thư mục mount của production. Chỉ được đọc/copy ở mục 2.6; downloads production chỉ được mount `:ro`.
+3. Mọi container, network, volume, image dev đều có tên bắt đầu bằng `ariazero-dev` hoặc `ariazero-smoke`, và có label `ariazero.dev=true`.
+   - Chỉ dọn dẹp theo label, ví dụ `docker ps -aq --filter label=ariazero.dev=true`.
+   - **Cấm** chạy `docker system prune`, `docker image prune -a`, `docker volume prune`.
+4. Port dev chỉ dùng dải 26980–26999.
+   - **Không** publish các port 16980, 16800, 445, 6881, 9117.
+   - Không publish port BT.
+5. **Không** sửa Docker daemon, firewall, sshd, systemd, crontab, hay cài gói apt trên sv222. Cần gì thì dừng lại và hỏi chủ repo.
+6. **Không** ghi mật khẩu hay secret vào repo, commit, PR, log hoặc tin nhắn. Muốn biết mật khẩu thì chủ repo tự xem bằng `docker logs`.
+7. Trước mỗi lần build, chạy `df -h`. Còn trống dưới 10 GB thì dừng lại và báo.
+
+## 4. Phase 6 — Deploy v1 lên production sv222
+
+> Agent viết runbook này vào `docs/DEPLOY-sv222.md` ở Phase 5.
+> **Chỉ chạy khi chủ repo nói rõ "deploy".** Chạy từng bước, sau mỗi bước báo kết quả rồi mới làm bước tiếp theo.
+
+### Kiểm tra trước, cần chủ repo xác nhận
+- **PUID/PGID:** chọn trùng với user của Jellyfin. Nếu không trùng thì phải cùng group và dùng `UMASK=002`, để Jellyfin vẫn đọc và xóa được file.
+- **Port 16800:** có thứ gì đang gọi RPC trực tiếp qua port này không (extension trình duyệt, app điện thoại)? Nếu có thì đặt `ARIA2_RPC_EXPOSE=true` kèm secret mới.
+- **Samba:** máy nào đang map `\\192.168.50.222\downloads` sẽ mất kết nối sau khi deploy. Nếu vẫn cần share thì phải dựng SMB ở mức host, việc này nằm ngoài phạm vi plan.
+- **Jackett:** dữ liệu cũ nằm trong `<config>/jackett`. Nếu giữ `BasePathOverride=/jackett` thì `JACKETT_URL` phải có cả đường dẫn đó, ví dụ `http://jackett:9117/jackett`.
+
+### Các bước
+1. Lưu cấu hình container cũ: `docker inspect <prod> > ~/ariazero-backup/v0-inspect-<date>.json`, sau đó `chmod 600` file này.
+2. Tag lại image đang chạy: `docker tag <image id của prod> ariazero:v0-rollback`.
+3. `docker stop <prod>`. Từ đây bắt đầu downtime.
+4. Sao lưu config: `tar czf ~/ariazero-backup/config-<date>.tgz -C <config path> .`
+5. Đổi chủ sở hữu file: `sudo chown -R PUID:PGID <config path> <downloads path>`. Thư mục downloads lớn thì bước này sẽ lâu.
+6. Đổi tên container cũ: `docker rename <prod> ariazero-v0`. Giữ nguyên, không xóa, để còn rollback.
+7. Chạy v1 bằng `~/ariazero/docker-compose.yml` (chủ repo duyệt nội dung file trước), dùng đúng các đường dẫn host cũ. Nếu dùng Jackett thì bật profile `search`.
+8. Kiểm tra lần lượt:
+   - `/api/health` trả up;
+   - đăng nhập được;
+   - danh sách download và lịch sử khớp với trước khi deploy;
+   - tìm kiếm chạy được;
+   - tải thử một file nhỏ: Jellyfin được refresh, và file mới có đúng owner;
+   - thư mục media do resolve-media-dir tạo ra đúng cấu trúc.
+
+### Rollback (khi bất kỳ bước kiểm tra nào ở bước 8 bị lỗi)
+1. `docker compose down`
+2. Xóa nội dung `<config path>` rồi giải nén lại bản sao lưu ở bước 4 vào đó.
+3. `docker rename ariazero-v0 <tên cũ> && docker start <tên cũ>`
+
+Giữ container `ariazero-v0`, image `ariazero:v0-rollback` và các file sao lưu ít nhất 7 ngày. Sau đó chủ repo tự xóa.
