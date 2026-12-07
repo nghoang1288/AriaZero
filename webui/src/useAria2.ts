@@ -91,8 +91,6 @@ declare global {
   interface Window {
     AriaZeroServerConfig?: {
       rpcSecret?: string;
-      smbUser?: string;
-      smbPassword?: string;
       rpcSecretRequired?: boolean;
     };
   }

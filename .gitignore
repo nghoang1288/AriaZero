@@ -5,3 +5,6 @@ setup_repo.ps1
 *.zip
 *.db
 __pycache__/
+.env
+.env.*
+!.env.example

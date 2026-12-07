@@ -7,7 +7,7 @@ SESSION_FILE="${CONF_DIR}/aria2.session"
 DOWNLOAD_DIR="/downloads"
 
 mkdir -p "$CONF_DIR" "$DOWNLOAD_DIR"
-mkdir -p /var/run/samba /var/log/samba /var/run/supervisor
+mkdir -p /var/run/supervisor
 
 # Create empty session file if it doesn't exist
 touch "$SESSION_FILE"
@@ -80,9 +80,7 @@ fi
 
 
 
-# Ensure permissions on configuration and downloads folders
-chmod -R 755 "$DOWNLOAD_DIR"
-find "$DOWNLOAD_DIR" -type f -exec chmod 644 {} + 2>/dev/null || true
+# Ensure permissions on configuration folder (do not chmod/chown /downloads recursively)
 chmod 755 "$CONF_DIR"
 chmod 644 "$CONF_FILE" "$SESSION_FILE" 2>/dev/null || true
 
@@ -95,8 +93,6 @@ fi
 cat <<EOF > /var/www/html/config.js
 window.AriaZeroServerConfig = {
   rpcSecret: "${ARIA2_RPC_SECRET}",
-  smbUser: "${SMB_USER:-admin}",
-  smbPassword: "${SMB_PASSWORD:-123456}",
   rpcSecretRequired: ${RPC_REQUIRED}
 };
 EOF
@@ -109,54 +105,9 @@ if [ -n "$BASIC_AUTH_USER" ] && [ -n "$BASIC_AUTH_PASSWORD" ]; then
     sed -i '/server_name _;/a \    auth_basic "AriaZero Restricted Area";\n    auth_basic_user_file /etc/nginx/.htpasswd;' /etc/nginx/sites-available/default
 fi
 
-# Set up Samba configuration
-SMB_CONF="/etc/samba/smb.conf"
-
-cat <<EOF > "$SMB_CONF"
-[global]
-   workgroup = WORKGROUP
-   server string = Aria2 Samba Server
-   server role = standalone server
-   map to guest = bad user
-   dns proxy = no
-   security = user
-   create mask = 0777
-   directory mask = 0777
-   force create mode = 0777
-   force directory mode = 0777
-   force user = root
-   force group = root
-   load printers = no
-   printing = bsd
-   printcap name = /dev/null
-   disable spoolss = yes
-   logging = file
-   log file = /var/log/samba/log.%m
-   max log size = 1000
-
-[downloads]
-   comment = Aria2 Downloads Share
-   path = $DOWNLOAD_DIR
-   browsable = yes
-   writable = yes
-   read only = no
-EOF
-
-SMB_USER="${SMB_USER:-admin}"
-SMB_PASSWORD="${SMB_PASSWORD:-123456}"
-
-echo "Configuring Samba with authenticated access (User: ${SMB_USER})..."
-# Create system user if it doesn't exist (Debian useradd)
-if ! id "$SMB_USER" >/dev/null 2>&1; then
-    useradd -M -s /usr/sbin/nologin "$SMB_USER"
+if [ -n "$SMB_USER" ] || [ -n "$SMB_PASSWORD" ]; then
+    echo "WARNING: SMB_USER and SMB_PASSWORD are deprecated and ignored (Samba was removed in v1.0)."
 fi
-# Set Samba password
-(echo "$SMB_PASSWORD"; echo "$SMB_PASSWORD") | smbpasswd -a -s "$SMB_USER"
-
-cat <<EOF >> "$SMB_CONF"
-   guest ok = no
-   valid users = $SMB_USER
-EOF
 
 # === Jackett Setup ===
 JACKETT_DATA_DIR="/config/jackett"

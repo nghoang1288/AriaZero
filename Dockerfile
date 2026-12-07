@@ -7,7 +7,7 @@ COPY webui/ ./
 RUN npm run build
 
 # Stage 2: Download the matching architecture of aria2-zero
-FROM debian:stable-slim AS aria2-builder
+FROM debian:trixie-slim AS aria2-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
@@ -28,7 +28,7 @@ RUN mkdir -p /tmp/aria2 && \
     unzip /tmp/aria2.zip -d /tmp/aria2
 
 # Stage 3: Download Jackett
-FROM debian:stable-slim AS jackett-builder
+FROM debian:trixie-slim AS jackett-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
@@ -51,12 +51,11 @@ RUN mkdir -p /opt/jackett && \
     rm /tmp/jackett.tar.gz
 
 # Stage 4: Runtime container
-FROM debian:stable-slim
+FROM debian:trixie-slim
 
-# Install runtime dependencies: nginx, samba, supervisor, etc.
+# Install runtime dependencies: nginx, supervisor, etc.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     nginx-light \
-    samba \
     supervisor \
     ca-certificates \
     procps \
@@ -85,14 +84,10 @@ RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/disk_space_api.py
 # Expose ports:
 # 80: AriaZero WebUI (Nginx)
 # 6800: Aria2 RPC (Direct access if needed)
-# 445: SMB Server (Samba)
 # 6881: BitTorrent peer port (TCP/UDP)
-EXPOSE 80 6800 445 6881 6881/udp
+EXPOSE 80 6800 6881 6881/udp
 
 # Volumes for config and downloads
 VOLUME ["/config", "/downloads"]
-
-# OMDb API key for movie metadata (genre, Rotten Tomatoes, plot)
-ENV OMDB_API_KEY="2b2ca076"
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

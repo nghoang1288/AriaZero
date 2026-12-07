@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 DB_PATH = '/config/ariazero_history.db'
-OMDB_API_KEY = os.environ.get('OMDB_API_KEY', '2b2ca076')
+OMDB_API_KEY = os.environ.get('OMDB_API_KEY', '').strip()
 OMDB_CACHE_TTL = 604800  # 7 days in seconds
 
 hash_jobs = {}
@@ -2350,7 +2350,7 @@ class DiskSpaceHandler(BaseHTTPRequestHandler):
                 query_params = parse_qs(urlparse(self.path).query)
                 cat = query_params.get('cat', ['all'])[0]
                 force = query_params.get('force', ['false'])[0].lower() in ('true', '1')
-                omdb_key = self.headers.get('X-OMDb-API-Key') or self.headers.get('x-omdb-api-key') or OMDB_API_KEY
+                omdb_key = (self.headers.get('X-OMDb-API-Key') or self.headers.get('x-omdb-api-key') or '').strip() or OMDB_API_KEY
                 result = get_trending(cat, omdb_key, force_refresh=force)
 
                 self.send_response(200)

@@ -1092,7 +1092,7 @@ function AriaZeroFeaturesSection() {
             <div className="w-full sm:w-56">
               <input
                 type="text"
-                placeholder="e.g. 2b2ca076"
+                placeholder="Enter OMDb API key"
                 value={omdbApiKey}
                 onChange={(e) => {
                   setOmdbApiKey(e.target.value);
@@ -1198,12 +1198,12 @@ function IntegrationsSection() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-5 py-3.5 hover:bg-slate-800/10 transition-colors">
             <div className="sm:max-w-[55%]">
               <span className="text-xs font-semibold text-slate-200 block">Jellyfin URL</span>
-              <span className="text-[10px] text-slate-500">e.g., http://192.168.50.226:8096</span>
+              <span className="text-[10px] text-slate-500">e.g., http://jellyfin:8096</span>
             </div>
             <div className="w-full sm:w-64">
               <input
                 type="text"
-                placeholder="http://192.168.50.226:8096"
+                placeholder="http://jellyfin:8096"
                 value={jellyfinUrl}
                 onChange={(e) => setJellyfinUrl(e.target.value)}
                 className="w-full bg-input-bg border border-border-main rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-cyan-500/70"

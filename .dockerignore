@@ -8,8 +8,9 @@ webui/dist
 *.db
 *.pyc
 __pycache__
-deploy_local.py
-inspect_and_deploy.py
+scripts/dev
+.env
+.env.*
 setup_repo.ps1
 .idea
 .vscode

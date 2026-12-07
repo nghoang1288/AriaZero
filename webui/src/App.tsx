@@ -9,8 +9,6 @@ import {
   Folder, 
   Activity, 
   Menu,
-  Eye,
-  EyeOff,
   Link,
   X,
   CheckCircle,
@@ -620,7 +618,6 @@ function AppContent({
 }: AppContentProps) {
   const { isDragging } = useSmartDownload();
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
-  const [showSambaPass, setShowSambaPass] = useState(false);
 
   const activeCount = useMemo(() => {
     return allActiveAndWaiting.filter((t: Aria2Task) => t.status === 'active' && !isTorrentCompleted(t) && !isMetadataTask(t)).length;
@@ -1206,9 +1203,9 @@ function AppContent({
         </nav>
 
         {/* Sidebar Footer */}
-        <div className="p-4 border-t border-border-main bg-page-bg/30 shrink-0">
-          {diskSpace && (
-            <div className="mb-4">
+        {diskSpace && (
+          <div className="p-4 border-t border-border-main bg-page-bg/30 shrink-0">
+            <div>
               <div className="flex items-center justify-between text-xs text-text-dim mb-1.5">
                 <span className="flex items-center gap-1.5">
                   <Folder className="w-3.5 h-3.5 text-cyan-400" />
@@ -1229,29 +1226,8 @@ function AppContent({
                 <span>Total: {formatBytes(diskSpace.total)}</span>
               </div>
             </div>
-          )}
-          <div className="flex items-center justify-between text-xs text-text-dim mb-2">
-            <span>Samba Share</span>
-            <span className="text-emerald-400 font-semibold">Active</span>
           </div>
-          <div className="text-[11px] text-text-dim font-mono break-all bg-page-bg/60 p-2 rounded border border-border-main space-y-1">
-            <div>\\{window.location.hostname}\downloads</div>
-            <div className="flex items-center justify-between text-[9px] text-text-dim/80 mt-1">
-              <span>User: {window.AriaZeroServerConfig?.smbUser || 'admin'}</span>
-              <span className="flex items-center gap-1">
-                <span>Pass: {showSambaPass ? (window.AriaZeroServerConfig?.smbPassword || '123456') : '••••••'}</span>
-                <button
-                  type="button"
-                  onClick={() => setShowSambaPass(!showSambaPass)}
-                  className="text-text-dim hover:text-text-main focus:outline-none cursor-pointer"
-                  title={showSambaPass ? "Hide Password" : "Show Password"}
-                >
-                  {showSambaPass ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                </button>
-              </span>
-            </div>
-          </div>
-        </div>
+        )}
       </>
     );
   };
