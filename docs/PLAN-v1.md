@@ -1,5 +1,6 @@
 # AriaZero v1.0 — Kế hoạch triển khai
 
+> Đã áp dụng Bổ sung #1 (bổ sung này ghi đè mọi mục mâu thuẫn trong bản kế hoạch gốc phía trên).
 > Tài liệu cho agent triển khai. Lưu file này vào repo tại `docs/PLAN-v1.md`.
 > Đọc hết trước khi làm. Làm tuần tự từng Phase; hết mỗi Phase thì dừng lại cho chủ repo review.
 
@@ -501,3 +502,134 @@ Thêm `Makefile` với các target `dev`, `build`, `test`, `docker`, `smoke`. RE
 - Thông báo khi tải xong qua Telegram, ntfy hoặc webhook.
 - Expose các option `--category-dir` / `--category-dir-scope` của aria2-zero trong Settings.
 - PWA, i18n vi/en.
+
+---
+
+# PLAN-v1 — Bổ sung #1 (sau Phase 0)
+
+> Chỗ nào bổ sung này mâu thuẫn với PLAN-v1.md thì làm theo bổ sung này.
+
+## A. Quyết định đã chốt
+
+| # | Nội dung | Chốt |
+|---|---|---|
+| A1 | Phạm vi v1.0 | **Strangler.** Go làm cổng chính. `disk_space_api.py` tiếp tục chạy như "legacy API" nội bộ phía sau Go. **Không** port 18 endpoint và các poller trong v1.0; port dần ở v1.1–v1.4 (mục H). |
+| A2 | Database | Trong v1.0 giữ nguyên `/config/ariazero_history.db` và schema của nó, chỉ Python được ghi. Go dùng DB riêng `/config/ariazero/ariazero.db` (bảng `sessions`, `schema_migrations`). Gộp hai DB ở v1.4. |
+| A3 | Port BitTorrent | Giữ **6881** (tcp+udp), `ARIA2_BT_PORT=6881`. Bỏ con số 6888 trong plan cũ. |
+| A4 | Base image | `debian:trixie-slim` cho mọi stage Debian. Không dùng Alpine. |
+| A5 | Jackett | Tách container riêng như plan. Legacy API đọc `JACKETT_URL` và `JACKETT_API_KEY` từ env. |
+| A6 | Secret trong lịch sử git | Chủ repo tự đổi mật khẩu. Agent **không** rewrite lịch sử. |
+
+## B. Phase 1 — làm thêm
+
+- Xóa OMDb key hard-code ở `Dockerfile`, `disk_space_api.py`, `SettingsPanel.tsx`.
+  - Python đọc key từ env `OMDB_API_KEY` (không có giá trị mặc định). Header `X-OMDb-API-Key` gửi từ UI vẫn được ưu tiên nếu có.
+  - Không có key thì trending vẫn chạy, chỉ bỏ phần làm giàu dữ liệu từ OMDb.
+- Đổi placeholder Jellyfin `http://192.168.50.226:8096` thành `http://jellyfin:8096`.
+- `scripts/dev/deploy_local.py`, `scripts/dev/inspect_and_deploy.py`:
+  - đọc host, user, password, secret từ env hoặc tham số dòng lệnh, không có giá trị mặc định;
+  - thêm `scripts/dev/.env.example`;
+  - thêm `.env` vào `.gitignore`.
+
+## C. Phase 2 — thay §8.5 và §8.6 bằng "Legacy API gateway"
+
+### C1. Sửa Python ở mức tối thiểu (không đổi logic, path, JSON shape hay schema)
+- Port bind lấy từ env `LEGACY_API_PORT` (mặc định `8081`), vẫn chỉ nghe `127.0.0.1`.
+- Jackett:
+  - `JACKETT_URL` (ví dụ `http://jackett:9117`), không gắn cứng `/jackett`;
+  - `JACKETT_API_KEY`, nếu không có thì đọc `/config/jackett/ServerConfig.json` như cũ;
+  - chưa cấu hình gì thì `/api/jackett-status` trả `running:false` kèm message.
+- Secret cho aria2 RPC vẫn đọc từ `ARIA2_RPC_SECRET`. Go sẽ truyền secret nội bộ vào biến này khi khởi chạy Python.
+- Bỏ header `Access-Control-Allow-Origin: *` và handler OPTIONS.
+
+### C2. Go supervisor quản lý thêm tiến trình Python
+- Dùng chung cơ chế với aria2c: tự khởi động lại kèm backoff, log với `component=legacy-api`. Chỉ khởi chạy Python sau khi aria2 đã sẵn sàng.
+- Env truyền cho Python: `ARIA2_RPC_SECRET` (secret nội bộ), `LEGACY_API_PORT`, `JACKETT_URL`, `JACKETT_API_KEY`, `OMDB_API_KEY`, `TZ`.
+- `/api/health` thêm trường `"legacyApi":"up"|"down"`.
+- Khi tắt: gửi SIGTERM cho Python trước, sau đó mới tắt aria2 như §8.2.
+
+### C3. Proxy `/api/*` sang Python
+- Các route Go tự xử lý: `/api/health`, `/api/auth/*`, `/api/config`. Mọi `/api/*` còn lại được reverse proxy tới `127.0.0.1:$LEGACY_API_PORT`, và **bắt buộc đã đăng nhập**.
+- Xóa header `Authorization` do client gửi lên; Go tự gắn `Authorization: Bearer <secret nội bộ>`.
+- Xóa mọi header `Access-Control-*` trong response trả về.
+- Body tối đa 1 MiB.
+- Rate limit theo IP (dùng `golang.org/x/time/rate`):
+  - `/api/search` và `/api/trending`: 2 req/s, burst 5;
+  - các `/api/*` còn lại: 10 req/s, burst 20;
+  - vượt giới hạn thì trả 429.
+- Chặn SSRF và path ngay ở gateway, vi phạm thì trả 400:
+  - `/api/resolve-torrent`: `url` phải là http/https và có host:port trùng với `JACKETT_URL`.
+  - `/api/resolve-gdrive`: host phải là `drive.google.com`, `docs.google.com` hoặc `drive.usercontent.google.com`.
+  - `/api/resolve-media-dir`: `base_dir` sau khi `Clean` phải nằm trong thư mục download.
+- Viết unit test cho từng guard ở trên.
+
+### C4. CSP (thay §8.7)
+- Tự host font Outfit bằng `@fontsource/outfit` (hoặc bản variable); bỏ `@import` Google Fonts.
+- CSP sinh theo từng request:
+  - `connect-src 'self' ws://<Host> wss://<Host>`
+  - `img-src 'self' data: blob: https:` (cho poster OMDb)
+  - `font-src 'self'`
+  - các directive còn lại giữ như §8.7.
+- Kiểm tra thực tế trên Chrome và Firefox; có Safari thì kiểm tra thêm.
+
+## D. Phase 3 — Docker (bổ sung)
+
+- Giữ đúng các gói python3 mà legacy API đang dùng. Gỡ `nginx-light`, `supervisor`, `samba`, Jackett/.NET và script setup indexer.
+- Cài rõ thư viện runtime cho aria2c bản amd64: `libexpat1`, `zlib1g`, `libsqlite3-0`, `libstdc++6`, `libgcc-s1`.
+- Kiểm tra sha256 của cả hai file zip (giá trị trong `CURRENT_STATE.md` §1). Sai lệch thì build phải fail.
+- Kiểm tra release mới nhất của `zeromake/aria2-zero` có asset arm64 không:
+  - có thì nâng arm64 lên cùng version với amd64;
+  - không có thì giữ nguyên, và ghi rõ chênh lệch version trong README và `THIRD_PARTY_NOTICES.md`.
+- `EXPOSE 8080 6881 6881/udp`. Không publish `LEGACY_API_PORT`.
+
+## E. Phase 4 — WebUI (cụ thể theo `CURRENT_STATE.md` §6)
+
+- Xóa:
+  - `<script src="/config.js?v=1">` trong `index.html`;
+  - interface `AriaZeroServerConfig` và hàm `getRpcSecret()`;
+  - fallback `localStorage.ariazero_rpc_secret` (đồng thời xóa key này khỏi localStorage khi app khởi động).
+- Xóa phần chèn `token:` trong `sendRpc` và `sendBatchRpc`.
+- Xóa toàn bộ header `Authorization: Bearer` trong `App.tsx`, `DownloadsPage.tsx`, `SearchTorrentsPage.tsx`, `TaskDetailsDrawer.tsx`, `SettingsPanel.tsx`, `useAria2.ts`.
+- Gom mọi lệnh fetch về một helper `apiFetch()` dùng chung: credentials same-origin, gặp 401 thì chuyển về trang login.
+- Xóa khối Samba Share trong `App.tsx` và state `showSambaPass`.
+- Bỏ hack `location.port === '5173'` → `:16980` trong `useApiUrl.ts` và `useAria2.ts`. Thay bằng URL tương đối cộng với `server.proxy` của Vite (§10).
+- Link `/jackett/`:
+  - thêm env tùy chọn `JACKETT_PUBLIC_URL`, trả về qua `/api/config`;
+  - có giá trị thì link tới đó; không có thì ẩn link và hiện một dòng hướng dẫn ngắn.
+- Bỏ OMDb key mặc định trong UI.
+- Thêm script `typecheck` vào `package.json`, viết phù hợp với cấu hình tsconfig hiện có.
+
+## F. Phase 5 — CI (bổ sung)
+
+- Thay `docker.yml` (đang push `latest` mỗi lần push lên main) bằng `ci.yml` + `release.yml`.
+- Trong `ci.yml` thêm:
+  - bước quét secret bằng gitleaks (`gitleaks/gitleaks-action`);
+  - bước `python -m py_compile disk_space_api.py`.
+
+## G. Smoke test (bổ sung §12)
+
+- `ldd /usr/local/bin/aria2c` không có dòng "not found".
+- `/api/health` trả `legacyApi: up`.
+- `/api/disk` qua gateway: có cookie → 200, không có cookie → 401.
+- `/api/resolve-torrent?url=http://169.254.169.254/` → 400.
+- Gọi 10 request `/api/search` liên tiếp → có ít nhất một lần 429.
+- Từ host không truy cập được port 8081.
+
+## H. Lộ trình port Python → Go (sau v1.0)
+
+| Bản | Nhóm endpoint / job |
+|---|---|
+| v1.1 | disk, delete-files, file-hash (+status), settings (GET che giá trị token/key, POST bỏ qua giá trị đã che), jackett-status, search, resolve-torrent |
+| v1.2 | history + dismissed + poller: nghe WS notification và đối soát định kỳ bằng tellStopped/tellActive; giữ quy tắc "đang seeding = complete", bỏ qua `[metadata]`. Thêm: auto-retry, dọn file mồ côi, tracker updater, Jellyfin refresh, resolve-media-dir |
+| v1.3 | GDrive: resolve, OAuth refresh, retry queue. Go tự gọi `aria2.addUri` kèm header, **không** trả access token về trình duyệt; dùng OAuth client riêng thay vì client của OAuth Playground. Trending: apibay + Jackett + cache OMDb |
+| v1.4 | Gỡ Python khỏi image. Go tiếp quản DB cũ: copy sang `/config/ariazero/ariazero.db`, đổi tên file cũ thành `.migrated`, chạy migrations |
+
+Quy tắc áp dụng cho mỗi nhóm:
+1. Trước khi port, ghi lại request/response thật của Python thành fixture.
+2. Bản Go phải pass đúng các fixture đó (contract test).
+3. Gateway chuyển từng route từ Python sang Go. Phải có cách đưa route quay lại Python bằng env để rollback trong một bản phát hành.
+
+## I. Môi trường dev
+
+- Cần Go ≥1.24 trước khi bắt đầu Phase 2.
+- Docker trên máy Windows là không bắt buộc. Build image và chạy `smoke_test.sh` trên CI (`ubuntu-latest`); có Docker Desktop + WSL2 thì chạy local được.
