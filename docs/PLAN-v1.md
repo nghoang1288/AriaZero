@@ -1,0 +1,503 @@
+# AriaZero v1.0 — Kế hoạch triển khai
+
+> Tài liệu cho agent triển khai. Lưu file này vào repo tại `docs/PLAN-v1.md`.
+> Đọc hết trước khi làm. Làm tuần tự từng Phase; hết mỗi Phase thì dừng lại cho chủ repo review.
+
+---
+
+## 1. Bối cảnh (hiện trạng v0.x)
+
+Theo `entrypoint.sh` và README hiện tại:
+
+- Một image Debian, dùng `supervisord` để chạy cùng lúc: aria2c (aria2-zero), nginx (serve WebUI React/TS, proxy `/jsonrpc` và `/jackett`), Samba, Jackett, và một service Python (`disk_space_api.py`, có SQLite lưu lịch sử tải).
+- `entrypoint.sh` sinh ra `/var/www/html/config.js` chứa `rpcSecret`, `smbUser`, `smbPassword` dạng plaintext. **Ai tải được trang web là đọc được hết.**
+- `aria2.conf` mặc định bật `rpc-listen-all=true` và `rpc-allow-origin-all=true`. Không đặt `ARIA2_RPC_SECRET` thì RPC không có secret.
+- Basic Auth là tùy chọn, làm qua nginx (`BASIC_AUTH_USER/PASSWORD`), hash bằng SHA1 không salt.
+- Jackett được cấu hình sẵn (`BasePathOverride=/jackett`, `AllowExternal=true`), kèm một script tự thêm indexer công khai.
+- Mỗi lần khởi động: chạy `chmod -R 755 /downloads` và dùng `sed` ép một loạt option aria2 (force-save, check-integrity, auto-file-renaming, max-tries, retry-wait).
+- Tất cả tiến trình chạy bằng root.
+
+## 2. Mục tiêu v1.0
+
+1. Bỏ hoàn toàn Samba.
+2. Thay nginx + supervisord + Python bằng **một binary Go `ariazero-server`**. Binary này lo các việc:
+   - serve WebUI,
+   - đăng nhập,
+   - proxy JSON-RPC (cả HTTP lẫn WebSocket), tự chèn secret ở phía server,
+   - các API phụ (dung lượng đĩa, lịch sử, tìm kiếm),
+   - giám sát tiến trình aria2c.
+3. Trình duyệt **không bao giờ** nhận được RPC secret hay bất kỳ mật khẩu nào. Xóa `config.js`.
+4. aria2c chỉ nghe trên `127.0.0.1`. Ngoại lệ duy nhất là khi bật chế độ RPC trực tiếp, và khi đó bắt buộc phải có secret.
+5. Container chạy bằng user thường, theo `PUID`/`PGID`/`UMASK`.
+6. Tách Jackett thành container tùy chọn (xem §13).
+7. Image có version; CI tự build và test; có tài liệu hướng dẫn nâng cấp.
+
+## 3. Ngoài phạm vi
+
+- Không sửa hay viết lại aria2-zero, và không link code aria2 vào Go. Giữ ranh giới qua RPC vì aria2 dùng license GPL.
+- Không đổi định dạng `aria2.session`.
+- Không tích hợp HTTPS; ai cần thì dùng reverse proxy bên ngoài.
+- Không làm multi-user, không làm file manager (để sang v1.1).
+- Không redesign UI, ngoài những phần bắt buộc: trang login, bỏ phần SMB, đổi endpoint.
+
+## 4. Quy tắc làm việc cho agent
+
+- Mỗi Phase làm trên một branch riêng `v1/phase-N-<tên>`, dùng Conventional Commits. Build và test phải pass rồi mới báo xong.
+- **Dừng lại và hỏi chủ repo** khi gặp một trong các trường hợp sau:
+  - thấy secret, IP hoặc mật khẩu nằm trong code hay lịch sử git;
+  - hành vi thực tế khác với những gì plan này giả định (ghi vào `docs/CURRENT_STATE.md` kèm đề xuất);
+  - cần một quyết định nằm trong §13;
+  - trước khi push image, tạo release, xóa branch hoặc rewrite lịch sử git.
+- **Không được:** push lên Docker Hub; rewrite lịch sử git; thêm framework nặng (Gin, Echo, ORM…). Ưu tiên dùng stdlib.
+- Go:
+  - dùng `gofmt` và `golangci-lint`;
+  - log bằng `log/slog`;
+  - wrap error có ngữ cảnh;
+  - không dùng global state, trừ config.
+- TypeScript: theo convention đang có trong `webui/`.
+- Chỗ nào plan yêu cầu "giữ tương thích" mà làm không được thì phải ghi rõ lý do trong PR.
+
+## 5. Kiến trúc đích
+
+```
+container ariazero
+├── tini (PID 1)
+└── entrypoint.sh (root) → tạo user theo PUID/PGID → gosu → ariazero-server
+    ├── :8080  /            WebUI (go:embed)
+    │          /api/*       auth, config, disk, history, search
+    │          /jsonrpc     proxy HTTP + WebSocket → 127.0.0.1:6800 (server tự chèn token)
+    └── child process: aria2c (aria2-zero, version pin)
+                        RPC 127.0.0.1:6800, BT 6888/tcp+udp
+
+jackett (container riêng, tùy chọn) ← ariazero-server gọi API qua JACKETT_URL
+```
+
+### 5.1 Cấu trúc repo
+
+```
+server/
+  go.mod                      # module github.com/nghoang1288/AriaZero/server
+  cmd/ariazero-server/main.go # subcommand: serve (mặc định), healthcheck
+  internal/config/            # đọc env, validate, giá trị mặc định
+  internal/aria2/             # supervisor tiến trình + RPC client nội bộ + listener notification
+  internal/auth/              # login, session, rate limit, middleware
+  internal/rpcproxy/          # proxy HTTP/WS, chèn token, chính sách method/option
+  internal/store/             # SQLite (modernc.org/sqlite), migrations
+  internal/api/               # health, me, config, disk, history, search
+  internal/web/               # embed dist, SPA fallback, security headers
+  internal/web/dist/.gitkeep  # placeholder để go build chạy được khi chưa build UI
+webui/                        # giữ nguyên vị trí
+docker/entrypoint.sh
+docker/aria2.conf.default
+scripts/smoke_test.sh
+scripts/dev/                  # deploy_local.py, inspect_and_deploy.py chuyển vào đây
+docs/PLAN-v1.md, docs/CURRENT_STATE.md
+Dockerfile, docker-compose.yml, Makefile, CHANGELOG.md, LICENSE, THIRD_PARTY_NOTICES.md
+```
+
+Thư viện được phép dùng:
+
+- stdlib `net/http` (routing theo pattern của Go ≥1.22)
+- `github.com/coder/websocket`
+- `modernc.org/sqlite` (pure Go, để build được với `CGO_ENABLED=0`)
+- `golang.org/x/crypto/bcrypt`
+
+Dùng Go stable mới nhất (≥1.24) và Node LTS hiện hành.
+
+### 5.2 Biến môi trường
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `ARIAZERO_PORT` | `8080` | Port HTTP bên trong container |
+| `ARIAZERO_USERNAME` | `admin` | |
+| `ARIAZERO_PASSWORD` | trống | Để trống thì lần đầu tự sinh mật khẩu ngẫu nhiên 20 ký tự, lưu hash vào `auth.json`, và in plaintext **một lần** ra log kèm banner dễ thấy |
+| `ARIAZERO_AUTH_DISABLED` | `false` | Chỉ dùng khi đã có lớp auth bên ngoài (Authelia, Cloudflare Access…). Mỗi lần khởi động đều log cảnh báo |
+| `ARIAZERO_SESSION_TTL` | `720h` | Phiên kiểu sliding |
+| `ARIAZERO_COOKIE_SECURE` | `auto` | `auto`: bật Secure khi request là TLS, hoặc có `X-Forwarded-Proto=https` từ proxy tin cậy |
+| `ARIAZERO_TRUSTED_PROXIES` | trống | Danh sách CIDR được tin `X-Forwarded-For` / `X-Forwarded-Proto` |
+| `ARIAZERO_ALLOWED_ORIGINS` | trống | Origin bổ sung được phép (dùng khi dev) |
+| `ARIAZERO_CONFIG_DIR` / `ARIAZERO_DOWNLOAD_DIR` | `/config` / `/downloads` | Cho phép chạy ngoài Docker khi dev |
+| `ARIAZERO_LOG_LEVEL` | `info` | |
+| `ARIA2C_PATH` | đường dẫn hiện tại trong image | |
+| `ARIA2_BT_PORT` | `6888` | Dùng cho cả `listen-port` và `dht-listen-port` |
+| `ARIA2_RPC_EXPOSE` | `false` | `true` thì aria2 nghe `0.0.0.0:6800`, cho extension trình duyệt hoặc app mobile |
+| `ARIA2_RPC_SECRET` | trống | **Bắt buộc** khi `EXPOSE=true`. Thiếu thì thoát với thông báo lỗi rõ ràng |
+| `JACKETT_URL`, `JACKETT_API_KEY` | trống | Để trống thì tắt tính năng tìm kiếm |
+| `PUID` / `PGID` / `UMASK` / `TZ` | `1000` / `1000` / `022` / `UTC` | |
+
+Các biến cũ (deprecated):
+
+- `BASIC_AUTH_USER/PASSWORD`: nếu chưa đặt `ARIAZERO_USERNAME/PASSWORD` thì dùng thay, kèm log cảnh báo. Xóa hẳn ở v2.
+- `SMB_*`: bỏ qua, kèm log cảnh báo.
+
+### 5.3 Dữ liệu trong /config
+
+```
+/config/
+├── aria2.conf        # user được sửa; các option bắt buộc bị override qua CLI (§8.2)
+├── aria2.session
+└── ariazero/
+    ├── ariazero.db   # SQLite: history, sessions, schema_migrations
+    └── auth.json     # bcrypt hash khi mật khẩu tự sinh, chmod 600
+```
+
+Nếu Phase 0 phát hiện DB lịch sử đang nằm ở chỗ khác thì xử lý theo một trong hai cách: giữ nguyên đường dẫn cũ, hoặc tự di chuyển một lần lúc khởi động. Ghi rõ đã chọn cách nào.
+
+### 5.4 Routes
+
+| Method | Path | Auth | Mô tả |
+|---|---|---|---|
+| GET | `/api/health` | không | `{"status":"ok","aria2":"up"\|"down"}` |
+| GET | `/api/auth/me` | không | `{authEnabled, authenticated, username}` |
+| POST | `/api/auth/login` | không | `{username,password}` → set cookie; trả 401 hoặc 429 (`Retry-After`) |
+| POST | `/api/auth/logout` | có | Xóa session |
+| GET | `/api/config` | có | `{version, features:{search:boolean}}`, thay cho `config.js` |
+| POST | `/jsonrpc` | có | Proxy JSON-RPC qua HTTP |
+| GET+Upgrade | `/jsonrpc` | có | Proxy WebSocket |
+| GET | `/api/disk` | có | Dung lượng thư mục download. Giữ path và JSON shape như API Python cũ |
+| * | endpoint lịch sử | có | Giữ path và JSON shape như API Python cũ |
+| GET | `/api/search?q=&cat=` | có | Gọi Jackett ở phía server; trả 404 khi tính năng tắt |
+| GET | `/*` | không | WebUI, fallback về `index.html` |
+
+---
+
+## 6. Phase 0 — Khảo sát (chưa sửa code)
+
+Đọc toàn bộ: `Dockerfile`, `entrypoint.sh`, `nginx.conf`, `supervisord.conf`, `disk_space_api.py`, `.github/workflows/*`, `webui/` (package manager, cách gọi RPC, cách đọc `window.AriaZeroServerConfig`, các chỗ gọi `/jackett` và API Python).
+
+Viết `docs/CURRENT_STATE.md`, gồm:
+
+1. **aria2-zero được đưa vào image thế nào:** tải binary hay build từ source, version, URL, có checksum không. Binary đó là static hay dynamic (`ldd`)?
+2. **Bảng mọi endpoint của `disk_space_api.py`:** method, path, tham số, JSON trả về, ví dụ thực tế.
+3. **SQLite lịch sử:** đường dẫn file, schema đầy đủ, khi nào ghi (polling hay nghe notification), có gọi `removeDownloadResult` không.
+4. **Mọi location của nginx:** đặc biệt là header WebSocket và `/jackett`.
+5. **Cách WebUI dùng Jackett:** gọi trực tiếp từ trình duyệt hay qua proxy? API key lấy từ đâu?
+6. **Các chỗ WebUI phụ thuộc vào SMB.**
+7. **Kết quả quét secret:** chạy `gitleaks detect` trên toàn bộ lịch sử git, cộng với đọc tay `deploy_local.py` và `inspect_and_deploy.py`.
+
+**Xong khi:** đã có file `CURRENT_STATE.md`, và chủ repo xác nhận. Nếu có điểm nào lệch so với plan thì đề xuất cách chỉnh.
+
+## 7. Phase 1 — Bỏ Samba, dọn repo (vẫn dùng nginx)
+
+- Gỡ gói samba khỏi `Dockerfile`; gỡ chương trình smbd/nmbd khỏi `supervisord.conf`; gỡ toàn bộ khối Samba trong `entrypoint.sh`; bỏ `EXPOSE 445`.
+- Bỏ `smbUser` và `smbPassword` khỏi `config.js`; xóa UI liên quan đến SMB.
+- Chuyển `deploy_local.py` và `inspect_and_deploy.py` vào `scripts/dev/`. Mọi IP hoặc mật khẩu hard-code đổi thành tham số hay biến môi trường. Nếu lịch sử git có secret: **báo chủ repo để đổi secret đó**, không tự ý rewrite lịch sử.
+- Bỏ `chmod -R` trên `/downloads`.
+- Thêm `THIRD_PARTY_NOTICES.md`: ghi aria2-zero (GPL-2.0-or-later kèm ngoại lệ OpenSSL), link source, đúng version đang dùng.
+- Thêm `LICENSE` theo quyết định ở §13.
+- README: xóa mọi phần nói về SMB. Ghi chú để chủ repo tự sửa mô tả "About" trên GitHub (hiện vẫn ghi "AriaNg").
+
+**Xong khi:**
+- `docker build` thành công;
+- `docker run --rm <img> sh -c 'command -v smbd'` không ra gì;
+- tải thử một file qua UI vẫn chạy bình thường.
+
+## 8. Phase 2 — Backend Go `ariazero-server`
+
+### 8.1 Config
+- Đọc toàn bộ env ở §5.2 và validate.
+- Có lỗi cấu hình thì thoát với exit code ≠0 và thông báo dễ hiểu. Ví dụ: `EXPOSE=true` mà không có secret.
+
+### 8.2 aria2 supervisor
+
+**Chuẩn bị trước khi chạy:**
+- Nếu thiếu `aria2.conf` thì ghi template từ `docker/aria2.conf.default` (embed sẵn trong binary). Template này = nội dung mặc định hiện tại, bỏ các dòng `rpc-*`, cộng thêm các option trước đây bị ép bằng `sed`.
+- `touch aria2.session`.
+- **Không** sửa `aria2.conf` của user mỗi lần khởi động nữa.
+
+**Lệnh chạy:**
+
+```
+aria2c --conf-path=$CONFIG/aria2.conf
+       --dir=$DOWNLOADS
+       --input-file=$CONFIG/aria2.session --save-session=$CONFIG/aria2.session
+       --save-session-interval=60 --force-save=false
+       --enable-rpc=true --rpc-listen-port=6800
+       --rpc-listen-all=<ARIA2_RPC_EXPOSE> --rpc-allow-origin-all=false
+       --rpc-secret=<secret> --rpc-max-request-size=32M
+       --listen-port=$ARIA2_BT_PORT --dht-listen-port=$ARIA2_BT_PORT
+```
+
+Tham số CLI được ưu tiên hơn file conf. Nhờ vậy các dòng `rpc-secret`, `rpc-listen-all` còn sót trong conf cũ sẽ bị vô hiệu; ghi một dòng log info cho việc này.
+
+**Secret:**
+- `EXPOSE=false`: sinh 32 byte ngẫu nhiên mỗi lần khởi động, chỉ giữ trong bộ nhớ.
+- `EXPOSE=true`: dùng `ARIA2_RPC_SECRET`.
+- Secret có thể nhìn thấy qua `/proc` bên trong container; chấp nhận được và ghi chú điều này trong code.
+
+**Sẵn sàng:** gọi `aria2.getVersion` 200ms một lần, tối đa 15s. Thành công thì health trả `aria2: up`.
+
+**Tự khởi động lại khi crash:** backoff 1s → 2s → 4s … tối đa 30s. Chạy ổn 60s thì reset backoff.
+
+**Tắt (SIGTERM/SIGINT):**
+1. Ngừng nhận HTTP mới (`Shutdown`, timeout 5s).
+2. Gọi `aria2.saveSession`.
+3. Gửi SIGTERM cho aria2c, chờ tối đa 10s, quá thì SIGKILL.
+
+**Log:** stdout/stderr của aria2c đi qua slog với `component=aria2`.
+
+### 8.3 Auth
+
+**Mật khẩu:**
+- Lấy từ env; nếu không có thì đọc hash trong `auth.json`; nếu vẫn không có thì tự sinh (§5.2).
+- Muốn reset: xóa `auth.json` rồi khởi động lại.
+
+**Đăng nhập:**
+- So username bằng `subtle.ConstantTimeCompare`; mật khẩu hash bằng bcrypt cost 12.
+- Rate limit theo IP: sai 5 lần trong 15 phút thì trả 429 kèm `Retry-After`.
+- IP lấy từ `RemoteAddr`; chỉ đọc `X-Forwarded-For` khi request đến từ `TRUSTED_PROXIES`.
+
+**Session:**
+- Token 32 byte ngẫu nhiên, mã hóa base64url.
+- Trong SQLite chỉ lưu **sha256 của token**, cùng user và expires_at. Phiên tự gia hạn khi đã dùng hết hơn nửa TTL.
+- Cookie tên `az_session`, với các cờ `HttpOnly`, `SameSite=Strict`, `Path=/`, `Secure` theo `ARIAZERO_COOKIE_SECURE`.
+
+**Chống CSRF và CSWSH:** mọi POST/PUT/PATCH/DELETE và mọi WebSocket upgrade đều phải có `Origin` khớp `Host` (hoặc nằm trong `ALLOWED_ORIGINS`). Sai thì trả 403.
+
+**Thứ tự middleware:** recover → access log → security headers → auth (áp cho `/api/*` trừ health/me/login, và cho `/jsonrpc`) → handler.
+
+### 8.4 JSON-RPC proxy
+
+**HTTP POST `/jsonrpc`:**
+- Giới hạn body 32MB.
+- Parse được cả request đơn lẫn batch (mảng).
+- Biến đổi từng request (xem bên dưới), forward tới `http://127.0.0.1:6800/jsonrpc`, trả nguyên response về.
+- GET không kèm Upgrade trả 405, để chặn kiểu gọi JSONP của aria2.
+
+**WebSocket `/jsonrpc`:**
+- Kiểm tra cookie và Origin trước khi upgrade, rồi mở kết nối tới `ws://127.0.0.1:6800/jsonrpc`.
+- Chiều client → aria2: biến đổi từng message.
+- Chiều aria2 → client: chuyển nguyên (cả response lẫn notification).
+- Giới hạn message 32MB, có ping keepalive.
+- Session hết hạn thì đóng với mã **4401**; aria2 không kết nối được thì đóng với mã **1011**.
+
+**Biến đổi mỗi request:**
+1. Với method bắt đầu bằng `aria2.`:
+   - nếu `params[0]` là chuỗi bắt đầu bằng `token:` thì bỏ phần tử đó;
+   - sau đó chèn `"token:<secret>"` vào đầu `params`.
+2. Với `system.multicall`: áp bước 1 cho từng `{methodName, params}` bên trong.
+3. `system.listMethods` và `system.listNotifications`: giữ nguyên.
+4. Chặn `aria2.shutdown` và `aria2.forceShutdown`, kể cả khi nằm trong multicall. Trả JSON-RPC error.
+
+**Chính sách option.** Áp sau khi đã chèn token. Vị trí object options trong `params`:
+
+| Method | Vị trí options |
+|---|---|
+| `aria2.addUri` | 2 |
+| `aria2.addTorrent` | 3 |
+| `aria2.addMetalink` | 2 |
+| `aria2.changeOption` | 2 |
+| `aria2.changeGlobalOption` | 1 |
+
+Các luật:
+- `dir`: phải là đường dẫn tuyệt đối; sau `filepath.Clean` phải nằm trong `ARIAZERO_DOWNLOAD_DIR`.
+- `out`, và phần PATH trong `index-out` (dạng `INDEX=PATH`): không được là đường dẫn tuyệt đối, không chứa đoạn `..`.
+- Từ chối các key bắt đầu bằng `on-` hoặc `rpc-`.
+- Từ chối các key: `log`, `save-session`, `save-cookies`, `load-cookies`, `server-stat-of`, `server-stat-if`, `input-file`, `conf-path`, `dht-file-path`, `dht-file-path6`, `netrc-path`, `ca-certificate`, `certificate`, `private-key`, `daemon`, `enable-rpc`.
+- Vi phạm thì trả JSON-RPC error `{code:1, message:"option <key> không được phép"}` và **không** forward request đó.
+
+### 8.5 Port API Python
+- Viết lại **từng** endpoint đã liệt kê ở Phase 0, giữ nguyên path và JSON shape.
+- Disk dùng `syscall.Statfs`.
+- Lịch sử:
+  - dùng một WebSocket client nội bộ nghe `aria2.onDownloadComplete`, `onBtDownloadComplete`, `onDownloadError`, `onDownloadStop`;
+  - khi có sự kiện thì gọi `tellStatus` rồi upsert vào DB;
+  - cứ 60s đối soát lại bằng `tellStopped`, để không mất sự kiện trong lúc restart;
+  - giữ đúng hành vi cũ đã ghi trong `CURRENT_STATE.md`.
+- Có bảng `schema_migrations`. Nếu gặp DB cũ thì đọc tiếp được, không mất dữ liệu.
+
+### 8.6 Search (Jackett)
+- `GET /api/search`: server gọi `GET {JACKETT_URL}/api/v2.0/indexers/all/results?apikey=...&Query=...` (có lọc category nếu có).
+- Chuẩn hóa kết quả về dạng `{title, size, seeders, leechers, indexer, publishDate, magnet?, link?}`. Timeout 30s.
+- API key không bao giờ gửi xuống trình duyệt.
+- Link `.torrent` của Jackett trỏ tới host `jackett` trong mạng của compose. UI chỉ gửi link đó cho aria2 qua `addUri`, không mở trực tiếp trên trình duyệt.
+
+### 8.7 Static và security headers
+- Embed bằng `//go:embed all:dist`.
+- Cache: `/assets/*` để `max-age=31536000, immutable`; `index.html` để `no-cache`.
+- Header cho mọi response:
+  - `X-Content-Type-Options: nosniff`
+  - `Referrer-Policy: same-origin`
+  - `X-Frame-Options: DENY`
+  - CSP: `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`
+- Kiểm tra UI chạy đủ chức năng với CSP này. Phải nới chỗ nào thì ghi lý do.
+- Subcommand `ariazero-server healthcheck` gọi `/api/health` trên localhost, trả exit 0 hoặc 1.
+
+### 8.8 Unit test bắt buộc (`go test -race ./...`)
+- **Chèn token:** request đơn, batch, multicall, token do client tự gửi bị loại bỏ, notification không có id.
+- **Chính sách option:** `dir` nằm ngoài thư mục, `dir` tương đối, `../` lồng nhiều lớp, `out` tuyệt đối, `index-out` traversal, `on-download-complete`, `log` trong changeGlobalOption, shutdown nằm trong multicall.
+- **Auth:** sai mật khẩu; đủ 5 lần sai thì nhận 429; cờ cookie đúng; session hết hạn; Origin lạ bị 403; WebSocket với Origin lạ bị từ chối.
+- **Config:** `EXPOSE=true` mà thiếu secret; biến deprecated được map đúng.
+- **Supervisor:** dùng một script giả thay aria2c, chết liên tục, để kiểm tra backoff.
+
+## 9. Phase 3 — Đóng gói Docker
+
+Dockerfile multi-stage. Stage Node và stage Go chạy trên `$BUILDPLATFORM` để cross-compile, không cần QEMU:
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM node:lts-alpine AS webui
+WORKDIR /src/webui
+COPY webui/package*.json ./
+RUN npm ci
+COPY webui/ ./
+RUN npm run build
+
+FROM --platform=$BUILDPLATFORM golang:<stable>-alpine AS server
+ARG TARGETOS TARGETARCH VERSION=dev
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download
+COPY server/ ./
+COPY --from=webui /src/webui/dist ./internal/web/dist
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+    -o /out/ariazero-server ./cmd/ariazero-server
+
+FROM <base Debian slim hiện tại> AS final
+# Lấy aria2-zero đúng theo cách cũ (xem CURRENT_STATE.md),
+# nhưng pin bằng ARG ARIA2_ZERO_VERSION và kiểm tra sha256 nếu là file tải về.
+# Chỉ cài: ca-certificates tzdata tini gosu. KHÔNG cài nginx, supervisor, python3, samba, jackett.
+COPY --from=server /out/ariazero-server /usr/local/bin/
+COPY docker/entrypoint.sh /entrypoint.sh
+EXPOSE 8080 6888 6888/udp
+VOLUME ["/config", "/downloads"]
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD ["/usr/local/bin/ariazero-server","healthcheck"]
+ENTRYPOINT ["/usr/bin/tini","--","/entrypoint.sh"]
+```
+
+Dùng package manager mà webui đang dùng (npm, pnpm hay bun). Nếu aria2c là binary static thì có thể cân nhắc chuyển base sang alpine.
+
+`docker/entrypoint.sh` (khoảng 40 dòng, chạy bằng root):
+1. Tạo group và user `ariazero` theo `PGID`/`PUID`. Nếu ID đã tồn tại thì dùng lại.
+2. `mkdir -p /config /downloads`, rồi `chown -R ariazero:ariazero /config`. **Không** chown hay chmod đệ quy `/downloads`.
+3. Kiểm tra `gosu ariazero test -w /downloads`. Không ghi được thì in hướng dẫn sửa quyền rồi `exit 1`.
+4. Chạy `umask $UMASK` rồi `exec gosu ariazero ariazero-server`.
+5. Nếu `PUID=0` thì chạy bằng root và log cảnh báo.
+
+Xóa các file: `nginx.conf`, `supervisord.conf`, `disk_space_api.py`, `entrypoint.sh` cũ ở thư mục gốc, toàn bộ phần setup Jackett và phần sinh `config.js`.
+
+Thêm `docker-compose.yml`:
+
+```yaml
+services:
+  ariazero:
+    image: illusion1208/ariazero:1
+    ports: ["16980:8080", "6888:6888", "6888:6888/udp"]
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Ho_Chi_Minh
+      # - ARIAZERO_PASSWORD=...
+      # - JACKETT_URL=http://jackett:9117
+      # - JACKETT_API_KEY=...
+    volumes: ["./config:/config", "/path/to/downloads:/downloads"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    profiles: ["search"]
+    environment: [PUID=1000, PGID=1000, TZ=Asia/Ho_Chi_Minh]
+    volumes: ["./jackett:/config"]
+    ports: ["9117:9117"]   # README: nhắc đặt admin password cho Jackett
+    restart: unless-stopped
+```
+
+Thêm `Makefile` với các target `dev`, `build`, `test`, `docker`, `smoke`. README cũng ghi lệnh tương đương, cho ai dev trên Windows mà không có make.
+
+## 10. Phase 4 — WebUI
+
+- Xóa `<script src="config.js">` và mọi chỗ dùng `window.AriaZeroServerConfig`. Thay bằng `/api/auth/me` và `/api/config`.
+- RPC client:
+  - kết nối tới `${location.protocol==='https:'?'wss':'ws'}://${location.host}/jsonrpc`;
+  - **không gửi token**;
+  - xóa ô nhập RPC secret trong Settings nếu đang có.
+- Luồng auth:
+  - lúc khởi động gọi `/api/auth/me`; chưa đăng nhập thì hiện trang Login (theo style Nordic Frost);
+  - đăng nhập xong thì mở kết nối RPC;
+  - gặp HTTP 401 hoặc WebSocket đóng với mã 4401 thì quay về trang Login;
+  - WebSocket đóng với mã 1011 thì hiện banner "aria2 đang khởi động lại" và tự kết nối lại;
+  - có nút Đăng xuất.
+- Trang Login hiển thị lỗi sai thông tin, và báo 429 kèm thời gian chờ lấy từ `Retry-After`.
+- Search: gọi `/api/search`; ẩn hẳn khi `features.search=false`.
+- Disk và lịch sử: trỏ sang endpoint mới. Nếu đã giữ nguyên path thì không cần sửa gì.
+- Cấu hình proxy dev cho Vite: `'/api'` → `http://localhost:8080`, và `'/jsonrpc'` → `{ target: 'http://localhost:8080', ws: true }`. **Không** bật `changeOrigin`, để Origin vẫn khớp Host.
+- Chạy được `lint`, `tsc --noEmit` và `build` mà không có lỗi.
+
+## 11. Phase 5 — CI/CD, tài liệu, phát hành
+
+Đọc các workflow hiện có rồi sửa lại, không tạo thêm workflow trùng chức năng.
+
+**`ci.yml`** (chạy khi có PR hoặc push):
+- `golangci-lint`, `go test -race`;
+- webui: `ci`, `lint`, `typecheck`, `build`;
+- `docker build` cho amd64;
+- chạy `scripts/smoke_test.sh`.
+
+**`release.yml`** (chạy khi push tag `v*`):
+- buildx cho amd64 và arm64;
+- dùng `docker/metadata-action` để tạo tag `X.Y.Z`, `X.Y`, `X`; tag `latest` chỉ gắn cho bản không phải pre-release;
+- quét bằng Trivy (báo CRITICAL);
+- tạo GitHub Release, nội dung lấy từ CHANGELOG.
+- Phát hành bản đầu tiên là `v1.0.0-rc.1`. **Agent không tự push tag**; chủ repo sẽ làm.
+
+**Tài liệu:**
+- Viết lại README: tính năng, Quick Start bằng compose, bảng biến môi trường, ports, lưu ý bảo mật, mục nâng cấp từ 0.x (§14), hướng dẫn dev.
+- Thêm `CHANGELOG.md` theo định dạng Keep a Changelog.
+
+## 12. Smoke test và Definition of Done
+
+`scripts/smoke_test.sh` chạy trên CI Linux, các bước:
+
+1. Build image; chạy container với thư mục tạm và `PUID=$(id -u)`; chờ healthy.
+2. `GET /api/health` → 200.
+3. `GET /config.js` → 404. Nội dung HTML và JS được serve không chứa chuỗi secret.
+4. `POST /jsonrpc` khi chưa có cookie → 401.
+5. Đăng nhập sai 6 lần → lần thứ 6 nhận 429.
+6. Đăng nhập đúng (đọc mật khẩu tự sinh từ log) → có cookie.
+7. `aria2.getVersion` qua `/jsonrpc` (có cookie và Origin hợp lệ) → OK.
+8. Dựng một container `python -m http.server` phục vụ file 5MB, rồi gọi `addUri`. Poll đến khi tải xong; kiểm tra file tồn tại và owner = PUID.
+9. `addUri` với `dir=/etc` → JSON-RPC error. `changeGlobalOption {log:"/config/x"}` → JSON-RPC error.
+10. WebSocket với `Origin: http://evil.example` → bị từ chối.
+11. Không truy cập được port 6800 từ host; bên trong container, aria2 chỉ nghe 127.0.0.1.
+12. Thêm một download rồi pause, chạy `docker restart`. Download đó phải còn trong danh sách. Lịch sử cũ vẫn còn.
+
+**Definition of Done v1.0:**
+- [ ] Tất cả Phase đã merge; CI xanh; smoke test pass trên amd64 (arm64 tối thiểu build được).
+- [ ] Image không còn nginx, supervisor, python3, samba, jackett.
+- [ ] Không có secret hay mật khẩu nào xuất hiện trong response gửi xuống trình duyệt.
+- [ ] Từ bản 0.x nâng lên giữ được `aria2.conf`, `aria2.session` và lịch sử.
+- [ ] Image amd64 nhỏ hơn bản 0.x; ghi số liệu trước và sau vào PR.
+- [ ] README, CHANGELOG, LICENSE, THIRD_PARTY_NOTICES đã đầy đủ.
+
+## 13. Quyết định chờ chủ repo (agent dùng giá trị mặc định nếu chưa có trả lời)
+
+| # | Câu hỏi | Mặc định |
+|---|---|---|
+| 1 | Jackett: tách container riêng / giữ trong image / bỏ hẳn | Tách container riêng (profile `search`) |
+| 2 | Có giữ script tự thêm indexer (TPB, YTS, EZTV, LimeTorrents) không | Bỏ; để user tự chọn indexer trong Jackett |
+| 3 | Port bên trong container: 8080 hay giữ 80 | 8080 |
+| 4 | License cho code của chủ repo | MIT |
+| 5 | `allow-overwrite=true` + `auto-file-renaming=false` (file trùng tên sẽ bị ghi đè) | Giữ như hành vi cũ, chỉ đưa vào template mặc định |
+| 6 | Khi nào gắn tag `latest` | Chỉ khi chủ repo duyệt bản phát hành chính thức |
+
+## 14. Nâng cấp từ 0.x (đưa vào README)
+
+- Đổi `-p 16980:80` thành `-p 16980:8080`. Bỏ `-p 445:445`. Bỏ `-p 16800:6800`, trừ khi dùng `ARIA2_RPC_EXPOSE=true`.
+- Bỏ `SMB_USER` và `SMB_PASSWORD`. Muốn truy cập file qua mạng thì dùng share SMB của host hoặc NAS, trỏ vào thư mục downloads.
+- `BASIC_AUTH_USER/PASSWORD` → đổi sang `ARIAZERO_USERNAME/PASSWORD`. Tên cũ vẫn chạy trong v1.x nhưng có cảnh báo.
+- `ARIA2_RPC_SECRET` giờ chỉ cần khi bật `ARIA2_RPC_EXPOSE=true`.
+- Bản cũ chạy bằng root, nên cần chạy một lần trên host: `sudo chown -R 1000:1000 /path/to/config /path/to/downloads` (hoặc theo PUID/PGID đã chọn).
+- Jackett: chuyển `/config/jackett` sang volume của container Jackett, theo đường dẫn mà image Jackett yêu cầu. Nhớ đặt admin password cho Jackett.
+- Lần chạy đầu tiên: lấy mật khẩu đăng nhập trong `docker logs ariazero`.
+
+## 15. Sau v1.0 (backlog, chưa làm)
+
+- File manager:
+  - list, xóa, đổi tên, tải file về (hỗ trợ Range qua `http.ServeContent`);
+  - giới hạn đường dẫn trong thư mục download, đã resolve symlink.
+- Tự cập nhật danh sách tracker (URL cấu hình được) → `changeGlobalOption bt-tracker`.
+- Thông báo khi tải xong qua Telegram, ntfy hoặc webhook.
+- Expose các option `--category-dir` / `--category-dir-scope` của aria2-zero trong Settings.
+- PWA, i18n vi/en.
